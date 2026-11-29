@@ -4,6 +4,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::{App, Context, Entity, FocusHandle, Focusable, Subscription, WeakEntity, Window};
 use lumia_core::{AnnotationDocument, AppSettings, FolderNavigation, SettingsGroup, ViewerSession};
 
+use crate::comfy_workflow::ComfyWorkflowState;
 use crate::community_plugins::CommunityPluginsState;
 use crate::editing::EditState;
 use crate::large_image::LargeImageSession;
@@ -30,6 +31,7 @@ pub(crate) struct LumiaApp {
     pub(crate) editing: EditState,
     pub(crate) slideshow: SlideshowState,
     pub(crate) comparison: Option<crate::comparison::ComparisonState>,
+    pub(crate) comfy: ComfyWorkflowState,
     pub(crate) display_resample: crate::display_resample::ResamplePreview,
     pub(crate) gpu_display: crate::gpu_display::GpuDisplay,
     pub(crate) plugins: PluginUiState,
@@ -75,6 +77,7 @@ impl LumiaApp {
             plugins,
             plugin_management,
             comparison: None,
+            comfy: ComfyWorkflowState::default(),
             display_resample: Default::default(),
             gpu_display: Default::default(),
             community_plugins: CommunityPluginsState::default(),

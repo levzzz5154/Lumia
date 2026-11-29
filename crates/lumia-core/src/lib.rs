@@ -1,5 +1,6 @@
 mod annotation;
 mod annotation_text;
+mod comfyui;
 mod image;
 mod navigation;
 mod settings;
@@ -9,6 +10,7 @@ mod viewport;
 
 pub use annotation::*;
 pub use annotation_text::*;
+pub use comfyui::*;
 pub use image::*;
 pub use navigation::*;
 pub use settings::*;

@@ -46,6 +46,7 @@ impl LumiaApp {
         let Some(cancellation) = self.loads.begin_decode(generation) else {
             return;
         };
+        self.start_comfy_workflow_load(path.clone(), generation, cx);
         cx.notify();
 
         let probe_path = path.clone();

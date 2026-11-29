@@ -202,6 +202,14 @@ impl LumiaApp {
         {
             append_exif_lines(&mut lines, language, exif);
         }
+        if let Some(workflow) = self.comfy.workflow.as_ref() {
+            lines.push(format!(
+                "ComfyUI: {} nodes, {} prompts (press W to view)",
+                workflow.nodes.len(),
+                workflow.prompts.len()
+            ));
+        }
+
         lines
     }
 }

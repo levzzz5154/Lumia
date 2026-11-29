@@ -9,7 +9,7 @@ use crate::app::LumiaApp;
 use crate::i18n::{tr, TextKey};
 use crate::palette::Palette;
 use crate::util::status_message;
-use crate::Quit;
+use crate::{Quit, ToggleComfyBBoxes, ToggleComfyWorkflow};
 
 impl Render for LumiaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -41,6 +41,12 @@ impl Render for LumiaApp {
             .on_action(cx.listener(Self::toggle_fullscreen))
             .on_action(cx.listener(Self::exit_fullscreen))
             .on_action(cx.listener(Self::toggle_image_info))
+            .on_action(cx.listener(|this, _: &ToggleComfyWorkflow, _, cx| {
+                this.toggle_comfy_workflow_panel(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleComfyBBoxes, _, cx| {
+                this.toggle_comfy_bboxes(cx);
+            }))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_about))
             .on_action(cx.listener(Self::next_image))
@@ -54,6 +60,15 @@ impl Render for LumiaApp {
             .on_action(cx.listener(Self::rotate_counter_clockwise))
             .on_action(|_: &Quit, _: &mut Window, cx: &mut App| cx.quit())
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.comfy.resize_drag.is_some() {
+                        this.comfy.resize_drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .size_full()
             .flex()
             .flex_col()
@@ -68,7 +83,8 @@ impl Render for LumiaApp {
                     .overflow_hidden()
                     .child(self.render_viewer(window, palette, cx))
                     .children(self.render_edit_panel(palette, cx))
-                    .children(self.render_plugin_panel(palette, cx)),
+                    .children(self.render_plugin_panel(palette, cx))
+                    .children(self.render_comfy_workflow_panel(palette, cx)),
             )
             .children(
                 self.status_bar_visible()
@@ -341,7 +357,8 @@ impl LumiaApp {
                 .top(px(self.viewer.viewport().pan_y))
                 .child(image)
                 .children(crop_overlay)
-                .children(self.render_annotation_overlay(display_size, palette));
+                .children(self.render_annotation_overlay(display_size, palette))
+                .children(self.render_comfy_bboxes_overlay(display_size));
             if let Some((width, height)) = display_size {
                 image_frame = image_frame.w(px(width)).h(px(height));
             }

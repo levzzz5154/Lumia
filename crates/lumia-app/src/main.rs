@@ -11,6 +11,10 @@ mod annotation_text_input;
 mod app;
 mod bootstrap;
 mod cli;
+mod comfy_workflow;
+mod comfy_workflow_bboxes;
+mod comfy_workflow_graph;
+mod comfy_workflow_panel;
 mod common_decode;
 mod community_index;
 mod community_plugins;
@@ -140,6 +144,8 @@ actions!(
         ToggleFullscreen,
         ExitFullscreen,
         ToggleImageInfo,
+        ToggleComfyWorkflow,
+        ToggleComfyBBoxes,
         OpenSettings,
         About,
         CheckForUpdates,

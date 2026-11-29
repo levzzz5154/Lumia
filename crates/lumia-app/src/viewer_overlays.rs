@@ -260,6 +260,17 @@ impl LumiaApp {
                     },
                 ))
                 .child(context_menu_item_enabled(
+                    "comfy-workflow-menu-item",
+                    "ComfyUI Workflow",
+                    self.has_comfy_workflow(),
+                    Keystroke::parse("w").ok(),
+                    palette,
+                    cx,
+                    |this, _, _, cx| {
+                        this.toggle_comfy_workflow_panel(cx);
+                    },
+                ))
+                .child(context_menu_item_enabled(
                     "copy-file-path-menu-item",
                     tr(language, TextKey::CopyFilePath),
                     has_image,

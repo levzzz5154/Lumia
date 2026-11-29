@@ -6,8 +6,8 @@ use crate::persistence::save_settings;
 use crate::{
     About, CloseComparison, CompareImages, ExitFullscreen, NextImage, OpenFile, OpenSettings,
     PreviousImage, Quit, SelectLanguage, SelectPixelViewZoom, SelectResampleFilter,
-    SelectThemeAccent, ToggleComparisonTarget, ToggleFullscreen, ToggleImageInfo, ZoomFit, ZoomIn,
-    ZoomOut,
+    SelectThemeAccent, ToggleComfyBBoxes, ToggleComfyWorkflow, ToggleComparisonTarget,
+    ToggleFullscreen, ToggleImageInfo, ZoomFit, ZoomIn, ZoomOut,
 };
 
 impl LumiaApp {
@@ -131,6 +131,8 @@ impl LumiaApp {
         if let Some(key) = shortcuts.get(&ShortcutId::Quit) {
             bindings.push(KeyBinding::new(key.as_str(), Quit, Some("Lumia")));
         }
+        bindings.push(KeyBinding::new("w", ToggleComfyWorkflow, Some("Lumia")));
+        bindings.push(KeyBinding::new("b", ToggleComfyBBoxes, Some("Lumia")));
         bindings.extend(comparison_keybindings());
         cx.bind_keys(bindings);
     }

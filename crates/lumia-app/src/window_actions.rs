@@ -115,6 +115,37 @@ impl LumiaApp {
         let viewport_height = f32::from(viewport_size.height);
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
+        if let Some(drag) = self.comfy.resize_drag {
+            if event.dragging() {
+                match drag {
+                    crate::comfy_workflow::ComfyResizeDrag::PanelWidth => {
+                        let delta = self.comfy.resize_start_pos - x;
+                        let max_w = (viewport_width - 180.0)
+                            .max(crate::comfy_workflow::COMFY_PANEL_MIN_WIDTH);
+                        self.comfy.panel_width = (self.comfy.resize_start_size + delta)
+                            .clamp(crate::comfy_workflow::COMFY_PANEL_MIN_WIDTH, max_w);
+                    }
+                    crate::comfy_workflow::ComfyResizeDrag::PromptsHeight => {
+                        let delta = y - self.comfy.resize_start_pos;
+                        let max_h = (viewport_height - self.comfy.inspector_height - 200.0)
+                            .max(crate::comfy_workflow::COMFY_PROMPTS_MIN_HEIGHT);
+                        self.comfy.prompts_height = (self.comfy.resize_start_size + delta)
+                            .clamp(crate::comfy_workflow::COMFY_PROMPTS_MIN_HEIGHT, max_h);
+                    }
+                    crate::comfy_workflow::ComfyResizeDrag::InspectorHeight => {
+                        let delta = self.comfy.resize_start_pos - y;
+                        let max_h = (viewport_height - self.comfy.prompts_height - 200.0)
+                            .max(crate::comfy_workflow::COMFY_INSPECTOR_MIN_HEIGHT);
+                        self.comfy.inspector_height = (self.comfy.resize_start_size + delta)
+                            .clamp(crate::comfy_workflow::COMFY_INSPECTOR_MIN_HEIGHT, max_h);
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            self.comfy.resize_drag = None;
+            cx.notify();
+        }
         let in_zoom_menu_zone = self.ui.show_zoom_menu && {
             match self.ui.zoom_menu_anchor {
                 // Not measured yet, right after opening — use the old position.
