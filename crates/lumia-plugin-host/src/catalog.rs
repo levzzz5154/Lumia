@@ -46,6 +46,7 @@ pub struct PluginRegistry {
 
 impl PluginRegistry {
     pub fn discover() -> Self {
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
         let mut roots = plugin_roots();
         #[cfg(debug_assertions)]
         if let Ok(development_root) = std::env::var("LUMIA_PLUGIN_DEV_DIR") {
