@@ -24,10 +24,13 @@ const SNAP: u32 = 256;
 const OVERSCAN: u32 = 512;
 
 #[derive(Clone)]
-struct Geometry {
-    key: ResampleKey,
+pub(crate) struct Geometry {
+    pub(crate) key: ResampleKey,
     /// Top-left of the visible part of the image, in logical pixels.
     visible: (f32, f32),
+    /// Logical display size and pan offset used to place the image in its pane.
+    pub(crate) display: (f32, f32),
+    pub(crate) pan: (f32, f32),
 }
 
 fn geometry(
@@ -81,11 +84,13 @@ fn geometry(
             pixels: None,
         },
         visible,
+        display,
+        pan,
     })
 }
 
 impl LumiaApp {
-    fn magic_geometry(&self, slot: ResampleSlot, window: &Window) -> Option<Geometry> {
+    pub(crate) fn magic_geometry(&self, slot: ResampleSlot, window: &Window) -> Option<Geometry> {
         let main = !matches!(slot, ResampleSlot::ComparisonRight);
         let state = self.comparison.as_ref();
         let (path, dimensions, display, viewport_size, viewport) = if main {
@@ -235,6 +240,7 @@ impl LumiaApp {
                 preview.request(request, slot, handle, cx);
             }
         }
+        self.update_comparison_composite(window);
     }
 
     /// Always returns an MKS surface while MKS is selected. Missing or failed

@@ -313,3 +313,79 @@ fn pixel_view_blends_edges_by_coverage_at_fractional_zoom() {
         assert!(u16::from(pixels[8 + c]).abs_diff(average) <= 1);
     }
 }
+
+#[test]
+fn composite_blit_clips_to_pane_and_canvas() {
+    use crate::gpu_resample_pass::clip_composite_blit;
+
+    // Region overflows the left and right edges of a 100x80 left pane.
+    let blit = clip_composite_blit((-10, 5), (130, 50), (0, 0), (100, 80), (201, 80)).unwrap();
+    assert_eq!(blit.src_origin, (10, 0));
+    assert_eq!(blit.dst_origin, (0, 5));
+    assert_eq!(blit.size, (100, 50));
+
+    // Region placed in the right pane must not bleed across the divider at x=100.
+    let blit = clip_composite_blit((90, 10), (40, 30), (101, 0), (100, 80), (201, 80)).unwrap();
+    assert_eq!(blit.src_origin, (11, 0));
+    assert_eq!(blit.dst_origin, (101, 10));
+    assert_eq!(blit.size, (29, 30));
+
+    // Completely outside the pane clips to None.
+    assert!(clip_composite_blit((150, 0), (30, 30), (0, 0), (100, 80), (201, 80)).is_none());
+}
+
+#[test]
+fn composite_slots_places_both_comparison_panes_into_one_texture() {
+    use crate::gpu_resample_pass::clip_composite_blit;
+
+    let Some(mut gpu) = headless() else { return };
+    let solid = |bgra: [u8; 4]| DecodedImage {
+        pixels_bgra8: bgra.repeat(16 * 16),
+        width: 16,
+        height: 16,
+    };
+    let left_color = [10, 40, 220, 255];
+    let right_color = [230, 180, 20, 255];
+    let left_img = solid(left_color);
+    let right_img = solid(right_color);
+    let region = ImagePixelRect::new(0, 0, 16, 16);
+
+    for (slot, img, name) in [
+        (ResampleSlot::ComparisonLeft, &left_img, "left.png"),
+        (ResampleSlot::ComparisonRight, &right_img, "right.png"),
+    ] {
+        let req = ResampleRequest {
+            key: ResampleKey {
+                path: Path::new(name).to_path_buf(),
+                filter: ResampleFilter::NearestNeighbor,
+                width: 16,
+                height: 16,
+                region: Some(region),
+                source_dimensions: Some((16, 16)),
+                pixels: None,
+            },
+            source: ResampleSource::Bitmap(PreparedImage::from_decoded(img.clone()).render_image()),
+        };
+        assert!(gpu.render(slot, req).is_ok());
+    }
+
+    let canvas = (41, 20);
+    let left_blit = clip_composite_blit((2, 2), (16, 16), (0, 0), (20, 20), canvas).unwrap();
+    let right_blit = clip_composite_blit((23, 2), (16, 16), (21, 0), (20, 20), canvas).unwrap();
+    let texture = gpu
+        .composite_slots(
+            canvas,
+            &[
+                (ResampleSlot::ComparisonLeft, left_blit),
+                (ResampleSlot::ComparisonRight, right_blit),
+            ],
+        )
+        .unwrap();
+    let pixels = read_back(&gpu, &texture);
+    let at = |x: usize, y: usize| &pixels[(y * 41 + x) * 4..(y * 41 + x) * 4 + 4];
+
+    assert_eq!(at(5, 5), &left_color);
+    assert_eq!(at(20, 5), &[0, 0, 0, 0]);
+    assert_eq!(at(30, 5), &right_color);
+    assert_eq!(at(0, 0), &[0, 0, 0, 0]);
+}

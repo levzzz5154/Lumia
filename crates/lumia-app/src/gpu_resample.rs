@@ -8,7 +8,9 @@ use std::sync::Arc;
 use lumia_core::ImagePixelRect;
 
 use crate::display_resample::{ResampleKey, ResampleRequest, ResampleSlot, ResampleSource};
-use crate::gpu_resample_pass::{kernel, source_span, Pass, PARAMS_SIZE};
+use crate::gpu_resample_pass::{
+    composite_textures, kernel, source_span, CompositeBlit, Pass, PARAMS_SIZE,
+};
 
 // Half floats keep the signed, premultiplied sums between the two passes.
 const INTERMEDIATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -40,6 +42,7 @@ pub(crate) struct GpuResampler {
     params: [wgpu::Buffer; 2],
     max_dimension: u32,
     slots: [Slot; 3],
+    composite: Option<Arc<wgpu::Texture>>,
 }
 
 fn slot_index(slot: ResampleSlot) -> usize {
@@ -142,6 +145,7 @@ impl GpuResampler {
             layout,
             params,
             slots: Default::default(),
+            composite: None,
             device,
             queue,
         }
@@ -163,6 +167,32 @@ impl GpuResampler {
 
     pub(crate) fn clear(&mut self, slot: ResampleSlot) {
         self.slots[slot_index(slot)] = Slot::default();
+    }
+
+    pub(crate) fn clear_composite(&mut self) {
+        self.composite = None;
+    }
+
+    pub(crate) fn composite_slots(
+        &mut self,
+        canvas_size: (u32, u32),
+        layers: &[(ResampleSlot, CompositeBlit)],
+    ) -> Option<Arc<wgpu::Texture>> {
+        let resolved: Vec<(&wgpu::Texture, CompositeBlit)> = layers
+            .iter()
+            .filter_map(|&(slot, blit)| {
+                let (_, texture) = self.slots[slot_index(slot)].output.as_ref()?;
+                Some((texture.as_ref(), blit))
+            })
+            .collect();
+        composite_textures(
+            &self.device,
+            &self.queue,
+            &mut self.composite,
+            self.max_dimension,
+            canvas_size,
+            &resolved,
+        )
     }
 
     fn texture(

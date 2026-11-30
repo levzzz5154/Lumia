@@ -387,7 +387,12 @@ impl LumiaApp {
             self.image_path()
                 .and_then(|path| state.left_resample.latest_for(path))
         });
-        let left_tiled = if let Some(magic) = self.render_magic_content(
+        let left_tiled = if self
+            .gpu_display
+            .comparison_includes(crate::display_resample::ResampleSlot::ComparisonLeft)
+        {
+            Some(div().size_full().into_any_element())
+        } else if let Some(magic) = self.render_magic_content(
             crate::display_resample::ResampleSlot::ComparisonLeft,
             window,
         ) {
@@ -396,6 +401,17 @@ impl LumiaApp {
             None
         } else {
             self.render_large_image_content(window)
+        };
+        let right_tiled = if self
+            .gpu_display
+            .comparison_includes(crate::display_resample::ResampleSlot::ComparisonRight)
+        {
+            Some(div().size_full().into_any_element())
+        } else {
+            self.render_magic_content(
+                crate::display_resample::ResampleSlot::ComparisonRight,
+                window,
+            )
         };
         let left_pane = pane(
             "comparison-left",
@@ -419,10 +435,7 @@ impl LumiaApp {
             state.individual_target == Some(true),
             Some((self.self_handle.clone(), true)),
             state.error.as_deref(),
-            self.render_magic_content(
-                crate::display_resample::ResampleSlot::ComparisonRight,
-                window,
-            ),
+            right_tiled,
         );
 
         let capture = self.self_handle.clone();
@@ -453,8 +466,10 @@ impl LumiaApp {
         div()
             .id("comparison-view")
             .size_full()
+            .relative()
             .flex()
             .bg(rgb(palette.viewer_bg))
+            .children(self.render_comparison_gpu_composite())
             .child(wrap(
                 left_pane,
                 |s| &mut s.left_pane_bounds,
