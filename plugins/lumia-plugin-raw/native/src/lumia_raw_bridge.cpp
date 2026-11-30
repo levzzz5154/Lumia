@@ -25,7 +25,9 @@
 namespace {
 constexpr unsigned kMaxRawMemoryMegabytes = 512;
 constexpr size_t kMaxProcessedBytes = 512ULL * 1024ULL * 1024ULL;
-thread_local std::string last_error;
+constexpr size_t kLastErrorCapacity = 512;
+thread_local char last_error[kLastErrorCapacity] = {};
+thread_local size_t last_error_len = 0;
 
 struct LibRawCloser {
   void operator()(libraw_data_t *processor) const noexcept {
@@ -36,30 +38,55 @@ struct LibRawCloser {
 };
 using Processor = std::unique_ptr<libraw_data_t, LibRawCloser>;
 
-int32_t fail(int32_t status, const std::string &message) {
-  last_error = message;
+void clear_last_error() noexcept {
+  last_error[0] = '\0';
+  last_error_len = 0;
+}
+
+int32_t fail(int32_t status, const char *message) noexcept {
+  if (message == nullptr) {
+    clear_last_error();
+    return status;
+  }
+  const size_t max_copy = kLastErrorCapacity - 1;
+  size_t len = 0;
+  while (len < max_copy && message[len] != '\0') {
+    last_error[len] = message[len];
+    ++len;
+  }
+  last_error[len] = '\0';
+  last_error_len = len;
   return status;
 }
 
-int32_t fail_libraw(const char *operation, int error) {
+int32_t fail_libraw(const char *operation, int error) noexcept {
   const char *detail = libraw_strerror(error);
-  const std::string message = std::string(operation) + ": " +
-                              (detail != nullptr ? detail : "unknown error");
+  const char *op = operation != nullptr ? operation : "LibRaw error";
+  const char *msg = detail != nullptr ? detail : "unknown error";
+  const int written =
+      std::snprintf(last_error, kLastErrorCapacity, "%s: %s", op, msg);
+  if (written <= 0) {
+    clear_last_error();
+  } else {
+    const size_t n = static_cast<size_t>(written);
+    last_error_len = n < kLastErrorCapacity ? n : (kLastErrorCapacity - 1);
+    last_error[last_error_len] = '\0';
+  }
   switch (error) {
   case LIBRAW_FILE_UNSUPPORTED:
   case LIBRAW_REQUEST_FOR_NONEXISTENT_IMAGE:
   case LIBRAW_NOT_IMPLEMENTED:
-    return fail(LUMIA_RAW_UNSUPPORTED, message);
+    return LUMIA_RAW_UNSUPPORTED;
   case LIBRAW_UNSUFFICIENT_MEMORY:
   case LIBRAW_TOO_BIG:
   case LIBRAW_MEMPOOL_OVERFLOW:
-    return fail(LUMIA_RAW_RESOURCE_LIMIT, message);
+    return LUMIA_RAW_RESOURCE_LIMIT;
   case LIBRAW_DATA_ERROR:
   case LIBRAW_IO_ERROR:
   case LIBRAW_BAD_CROP:
-    return fail(LUMIA_RAW_CORRUPT, message);
+    return LUMIA_RAW_CORRUPT;
   default:
-    return fail(LUMIA_RAW_DECODE_FAILED, message);
+    return LUMIA_RAW_DECODE_FAILED;
   }
 }
 
@@ -117,7 +144,7 @@ int open_input(libraw_data_t *processor, const std::string &path) {
 }
 
 Processor create_processor() {
-  Processor processor(libraw_init(0));
+  Processor processor(libraw_init(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK));
   if (processor != nullptr) {
     processor->rawparams.max_raw_memory_mb = kMaxRawMemoryMegabytes;
     processor->params.use_camera_wb = 1;
@@ -229,7 +256,7 @@ uint32_t lumia_raw_bridge_abi_version(void) {
 
 int32_t lumia_raw_bridge_probe(const uint8_t *path_utf8, size_t path_len,
                                LumiaRawProbe *output) {
-  last_error.clear();
+  clear_last_error();
   if (output == nullptr) {
     return fail(LUMIA_RAW_INVALID_ARGUMENT, "probe output is null");
   }
@@ -256,7 +283,7 @@ int32_t lumia_raw_bridge_probe(const uint8_t *path_utf8, size_t path_len,
 
 int32_t lumia_raw_bridge_decode(const uint8_t *path_utf8, size_t path_len,
                                 LumiaRawImage *output) {
-  last_error.clear();
+  clear_last_error();
   if (output == nullptr) {
     return fail(LUMIA_RAW_INVALID_ARGUMENT, "image output is null");
   }
@@ -324,10 +351,10 @@ void lumia_raw_bridge_free_image(LumiaRawImage *image) {
 
 size_t lumia_raw_bridge_last_error(uint8_t *buffer, size_t capacity) {
   if (buffer == nullptr || capacity == 0) {
-    return last_error.size();
+    return last_error_len;
   }
-  const size_t length = std::min(last_error.size(), capacity - 1);
-  std::memcpy(buffer, last_error.data(), length);
+  const size_t length = std::min(last_error_len, capacity - 1);
+  std::memcpy(buffer, last_error, length);
   buffer[length] = 0;
   return length;
 }

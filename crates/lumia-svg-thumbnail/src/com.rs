@@ -9,10 +9,11 @@
 //! `windows-sys` exposes raw Win32 signatures but no COM interface vtables, so
 //! the few interfaces we need (a client view of `IStream`, our provider, and
 //! its `IClassFactory`) are declared by hand. Every entry point is defensive:
-//! `GetThumbnail` runs inside `catch_unwind` and any failure returns `E_FAIL`,
-//! letting the shell fall back to the default file icon rather than crashing
-//! the shell process.
+//! every exported and vtable callback runs inside `catch_unwind` so panics
+//! never unwind across FFI into the shell process.
 
+use std::mem::offset_of;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -22,6 +23,8 @@ use windows_sys::Win32::Foundation::{
 };
 
 mod provider;
+#[cfg(test)]
+mod tests;
 
 use self::provider::{thumbnail_query_interface, thumbnail_release, ThumbnailProvider};
 
@@ -41,6 +44,29 @@ const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
 static OBJECT_COUNT: AtomicU32 = AtomicU32::new(0);
 static LOCK_COUNT: AtomicU32 = AtomicU32::new(0);
 
+pub(super) fn catch_hresult(f: impl FnOnce() -> HRESULT) -> HRESULT {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(E_FAIL)
+}
+
+pub(super) fn catch_u32(f: impl FnOnce() -> u32) -> u32 {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(0)
+}
+
+pub(super) fn decrement_ref_count(counter: &AtomicU32) -> Option<u32> {
+    counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            current.checked_sub(1)
+        })
+        .ok()
+        .map(|previous| previous - 1)
+}
+
+pub(super) fn decrement_counter(counter: &AtomicU32) {
+    let _ = counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+        Some(current.saturating_sub(1))
+    });
+}
+
 fn guid_eq(left: &GUID, right: &GUID) -> bool {
     left.data1 == right.data1
         && left.data2 == right.data2
@@ -55,36 +81,43 @@ pub extern "system" fn DllGetClassObject(
     riid: *const GUID,
     ppv: *mut *mut core::ffi::c_void,
 ) -> HRESULT {
-    // SAFETY: the shell passes valid pointers for `rclsid`, `riid`, `ppv`.
-    unsafe {
-        if rclsid.is_null() || riid.is_null() || ppv.is_null() {
-            return E_FAIL;
+    catch_hresult(|| {
+        // SAFETY: we validate every raw pointer for null before dereferencing.
+        unsafe {
+            if !ppv.is_null() {
+                *ppv = ptr::null_mut();
+            }
+            if rclsid.is_null() || riid.is_null() || ppv.is_null() {
+                return E_FAIL;
+            }
+            if !guid_eq(&*rclsid, &CLSID_SVG_THUMBNAIL) {
+                return CLASS_E_CLASSNOTAVAILABLE;
+            }
+            let factory = Box::into_raw(ClassFactory::new());
+            let result = class_factory_query_interface(factory, riid, ppv);
+            if result != S_OK {
+                decrement_counter(&OBJECT_COUNT);
+                drop(Box::from_raw(factory));
+            } else {
+                // Hand the caller its reference and drop the factory's initial one
+                // so the object dies when the caller releases it.
+                class_factory_release(factory);
+            }
+            result
         }
-        if !guid_eq(&*rclsid, &CLSID_SVG_THUMBNAIL) {
-            return CLASS_E_CLASSNOTAVAILABLE;
-        }
-        let factory = Box::into_raw(ClassFactory::new());
-        let result = class_factory_query_interface(factory, &*riid, ppv);
-        if result != S_OK {
-            OBJECT_COUNT.fetch_sub(1, Ordering::SeqCst);
-            drop(Box::from_raw(factory));
-        } else {
-            // Hand the caller its reference and drop the factory's initial one
-            // so the object dies when the caller releases it.
-            class_factory_release(factory);
-        }
-        result
-    }
+    })
 }
 
 /// The DLL may unload once no objects or class-factory locks are outstanding.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if OBJECT_COUNT.load(Ordering::SeqCst) == 0 && LOCK_COUNT.load(Ordering::SeqCst) == 0 {
-        S_OK
-    } else {
-        S_FALSE
-    }
+    catch_hresult(|| {
+        if OBJECT_COUNT.load(Ordering::SeqCst) == 0 && LOCK_COUNT.load(Ordering::SeqCst) == 0 {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    })
 }
 
 // --- Client-side `IStream` -------------------------------------------------
@@ -110,10 +143,16 @@ struct IStreamVtbl {
 /// Read the entire contents of `stream` into memory, bailing out past
 /// `max_bytes`.
 fn read_stream_to_end(stream: *mut core::ffi::c_void, max_bytes: usize) -> Result<Vec<u8>, ()> {
+    if stream.is_null() {
+        return Err(());
+    }
     // SAFETY: the shell hands us a valid `IStream*`; its first member is the
     // vtable pointer, whose `Read` slot we call below.
-    let vtable = unsafe { &**(stream as *const *const IStreamVtbl) };
-    let read = vtable.read;
+    let vtable_ptr = unsafe { *(stream as *const *const IStreamVtbl) };
+    if vtable_ptr.is_null() {
+        return Err(());
+    }
+    let read = unsafe { (*vtable_ptr).read };
 
     let mut contents = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
@@ -129,16 +168,22 @@ fn read_stream_to_end(stream: *mut core::ffi::c_void, max_bytes: usize) -> Resul
                 &mut got,
             )
         };
+        if result != S_OK && result != S_FALSE {
+            return Err(());
+        }
+        let got = got as usize;
+        if got > chunk.len() {
+            return Err(());
+        }
         if got == 0 {
-            // EOF, or an error reported without bytes — either way we are done.
             break;
         }
-        if result != S_OK {
+        if contents.len().saturating_add(got) > max_bytes {
             return Err(());
         }
-        contents.extend_from_slice(&chunk[..got as usize]);
-        if contents.len() > max_bytes {
-            return Err(());
+        contents.extend_from_slice(&chunk[..got]);
+        if result == S_FALSE {
+            break;
         }
     }
     Ok(contents)
@@ -146,12 +191,15 @@ fn read_stream_to_end(stream: *mut core::ffi::c_void, max_bytes: usize) -> Resul
 
 // --- `IClassFactory` object -------------------------------------------------
 
+#[repr(C)]
 struct ClassFactory {
     // See `ThumbnailProvider::vtable`.
     #[allow(dead_code)]
     vtable: &'static ClassFactoryVtbl,
     ref_count: AtomicU32,
 }
+
+const _: () = assert!(offset_of!(ClassFactory, vtable) == 0);
 
 #[repr(C)]
 struct ClassFactoryVtbl {
@@ -194,190 +242,109 @@ unsafe extern "system" fn class_factory_query_interface(
     riid: *const GUID,
     ppv: *mut *mut core::ffi::c_void,
 ) -> HRESULT {
-    // SAFETY: valid COM call arguments, as in `thumbnail_query_interface`.
-    unsafe {
-        let iid = &*riid;
-        if guid_eq(iid, &IID_IUnknown) || guid_eq(iid, &IID_ICLASS_FACTORY) {
-            (*this).ref_count.fetch_add(1, Ordering::SeqCst);
-            *ppv = this as *mut core::ffi::c_void;
-            S_OK
-        } else {
-            *ppv = ptr::null_mut();
-            E_NOINTERFACE
+    catch_hresult(|| {
+        // SAFETY: we validate `this`, `riid`, and `ppv` for null before use.
+        unsafe {
+            if !ppv.is_null() {
+                *ppv = ptr::null_mut();
+            }
+            if this.is_null() || riid.is_null() || ppv.is_null() {
+                return E_FAIL;
+            }
+            let iid = &*riid;
+            if guid_eq(iid, &IID_IUnknown) || guid_eq(iid, &IID_ICLASS_FACTORY) {
+                (*this).ref_count.fetch_add(1, Ordering::SeqCst);
+                *ppv = this as *mut core::ffi::c_void;
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
         }
-    }
+    })
 }
 
 unsafe extern "system" fn class_factory_add_ref(this: *mut ClassFactory) -> u32 {
-    // SAFETY: `this` is a valid `ClassFactory*` while the caller holds a
-    // reference.
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::SeqCst) + 1 }
+    catch_u32(|| {
+        if this.is_null() {
+            return 0;
+        }
+        // SAFETY: `this` is a non-null `ClassFactory*` while the caller holds
+        // a reference.
+        unsafe {
+            (*this)
+                .ref_count
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1)
+        }
+    })
 }
 
 unsafe extern "system" fn class_factory_release(this: *mut ClassFactory) -> u32 {
-    // SAFETY: see `class_factory_add_ref`.
-    let remaining = unsafe { (*this).ref_count.fetch_sub(1, Ordering::SeqCst) - 1 };
-    if remaining == 0 {
-        OBJECT_COUNT.fetch_sub(1, Ordering::SeqCst);
-        // SAFETY: the factory was created with `Box::into_raw` and its last
-        // reference is now gone.
-        unsafe { drop(Box::from_raw(this)) };
-    }
-    remaining
+    catch_u32(|| {
+        if this.is_null() {
+            return 0;
+        }
+        // SAFETY: see `class_factory_add_ref`.
+        let Some(remaining) = (unsafe { decrement_ref_count(&(*this).ref_count) }) else {
+            return 0;
+        };
+        if remaining == 0 {
+            decrement_counter(&OBJECT_COUNT);
+            // SAFETY: the factory was created with `Box::into_raw` and its last
+            // reference is now gone.
+            unsafe { drop(Box::from_raw(this)) };
+        }
+        remaining
+    })
 }
 
 unsafe extern "system" fn class_factory_create_instance(
-    _this: *mut ClassFactory,
+    this: *mut ClassFactory,
     outer: *mut core::ffi::c_void,
     riid: *const GUID,
     ppv: *mut *mut core::ffi::c_void,
 ) -> HRESULT {
-    // Aggregation is not supported.
-    if !outer.is_null() {
-        return CLASS_E_NOAGGREGATION;
-    }
-    // SAFETY: valid COM call arguments; `riid`/`ppv` mirror the class factory.
-    unsafe {
-        let provider = Box::into_raw(ThumbnailProvider::new());
-        let result = thumbnail_query_interface(provider, &*riid, ppv);
-        if result == S_OK {
-            // Hand the caller its reference and drop the factory's initial one
-            // so the object dies when the caller releases it.
-            thumbnail_release(provider);
-        } else {
-            OBJECT_COUNT.fetch_sub(1, Ordering::SeqCst);
-            drop(Box::from_raw(provider));
+    catch_hresult(|| {
+        // SAFETY: we validate raw COM pointers for null before dereferencing.
+        unsafe {
+            if !ppv.is_null() {
+                *ppv = ptr::null_mut();
+            }
+            if this.is_null() || riid.is_null() || ppv.is_null() {
+                return E_FAIL;
+            }
+            // Aggregation is not supported.
+            if !outer.is_null() {
+                return CLASS_E_NOAGGREGATION;
+            }
+            let provider = Box::into_raw(ThumbnailProvider::new());
+            let result = thumbnail_query_interface(provider, riid, ppv);
+            if result == S_OK {
+                // Hand the caller its reference and drop the factory's initial one
+                // so the object dies when the caller releases it.
+                thumbnail_release(provider);
+            } else {
+                decrement_counter(&OBJECT_COUNT);
+                drop(Box::from_raw(provider));
+            }
+            result
         }
-        result
-    }
+    })
 }
 
 unsafe extern "system" fn class_factory_lock_server(
-    _this: *mut ClassFactory,
+    this: *mut ClassFactory,
     f_lock: i32,
 ) -> HRESULT {
-    if f_lock != 0 {
-        LOCK_COUNT.fetch_add(1, Ordering::SeqCst);
-    } else {
-        LOCK_COUNT.fetch_sub(1, Ordering::SeqCst);
-    }
-    S_OK
-}
-
-#[cfg(test)]
-mod tests {
-    use super::provider::{provider_query_interface, provider_release};
-    use super::*;
-
-    fn release_factory(ppv: *mut core::ffi::c_void) {
-        let factory = ppv as *mut ClassFactory;
-        // SAFETY: `ppv` came from `DllGetClassObject`, which returned a factory
-        // with a single reference owned by the caller.
-        unsafe { class_factory_release(factory) };
-    }
-
-    #[test]
-    fn rejects_unknown_clsid() {
-        let unknown = GUID::from_u128(0x11111111_2222_3333_4444_555555555555);
-        let mut ppv = ptr::null_mut();
-        let result = DllGetClassObject(&unknown, &IID_ICLASS_FACTORY, &mut ppv);
-        assert_eq!(result, CLASS_E_CLASSNOTAVAILABLE);
-        assert!(ppv.is_null());
-    }
-
-    #[test]
-    fn returns_class_factory_for_known_clsid() {
-        let mut ppv = ptr::null_mut();
-        let result = DllGetClassObject(&CLSID_SVG_THUMBNAIL, &IID_ICLASS_FACTORY, &mut ppv);
-        assert_eq!(result, S_OK);
-        assert!(!ppv.is_null());
-        release_factory(ppv);
-    }
-
-    #[test]
-    fn factory_creates_provider_and_rejects_aggregation() {
-        let mut ppv = ptr::null_mut();
-        let result = DllGetClassObject(&CLSID_SVG_THUMBNAIL, &IID_ICLASS_FACTORY, &mut ppv);
-        assert_eq!(result, S_OK);
-        let factory = ppv as *mut ClassFactory;
-
-        // Creating a provider object returns a live `IThumbnailProvider`.
-        let mut provider = ptr::null_mut();
-        let result = unsafe {
-            class_factory_create_instance(
-                factory,
-                ptr::null_mut(),
-                &IID_ITHUMBNAIL_PROVIDER,
-                &mut provider,
-            )
-        };
-        assert_eq!(result, S_OK);
-        assert!(!provider.is_null());
-        // SAFETY: `provider` is the caller's reference on the interface.
-        unsafe { provider_release(provider) };
-
-        // Aggregation is not supported.
-        let mut rejected = ptr::null_mut();
-        let result = unsafe {
-            class_factory_create_instance(
-                factory,
-                1 as *mut core::ffi::c_void,
-                &IID_ITHUMBNAIL_PROVIDER,
-                &mut rejected,
-            )
-        };
-        assert_eq!(result, CLASS_E_NOAGGREGATION);
-        assert!(rejected.is_null());
-
-        release_factory(ppv);
-    }
-
-    #[test]
-    fn provider_surfaces_all_interfaces() {
-        let mut ppv = ptr::null_mut();
-        let result = DllGetClassObject(&CLSID_SVG_THUMBNAIL, &IID_ICLASS_FACTORY, &mut ppv);
-        assert_eq!(result, S_OK);
-        let factory = ppv as *mut ClassFactory;
-
-        let mut provider = ptr::null_mut();
-        let result = unsafe {
-            class_factory_create_instance(
-                factory,
-                ptr::null_mut(),
-                &IID_IINITIALIZE_WITH_STREAM,
-                &mut provider,
-            )
-        };
-        assert_eq!(result, S_OK);
-
-        // QueryInterface round-trips to `IThumbnailProvider` on the same object.
-        // `IThumbnailProvider` carries its own vtable, so its interface pointer
-        // differs from the base `IInitializeWithStream` pointer, but IUnknown
-        // identity and refcounting are shared across both.
-        let provider_ptr = provider as *mut ThumbnailProvider;
-        let mut provider_interface = ptr::null_mut();
-        let result = unsafe {
-            thumbnail_query_interface(
-                provider_ptr,
-                &IID_ITHUMBNAIL_PROVIDER,
-                &mut provider_interface,
-            )
-        };
-        assert_eq!(result, S_OK);
-        assert_ne!(provider_interface, provider);
-
-        // IUnknown queried through the `IThumbnailProvider` pointer resolves
-        // back to the same base object.
-        let mut unknown = ptr::null_mut();
-        let result =
-            unsafe { provider_query_interface(provider_interface, &IID_IUnknown, &mut unknown) };
-        assert_eq!(result, S_OK);
-        assert_eq!(unknown, provider);
-
-        // SAFETY: both references are released below.
-        unsafe { provider_release(provider_interface) };
-        unsafe { thumbnail_release(provider_ptr) };
-
-        release_factory(ppv);
-    }
+    catch_hresult(|| {
+        if this.is_null() {
+            return E_FAIL;
+        }
+        if f_lock != 0 {
+            LOCK_COUNT.fetch_add(1, Ordering::SeqCst);
+        } else {
+            decrement_counter(&LOCK_COUNT);
+        }
+        S_OK
+    })
 }

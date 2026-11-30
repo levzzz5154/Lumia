@@ -8,7 +8,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::installer::accept_installer_status;
+use crate::installer::{accept_installer_status, msiexec_path};
 
 const UPGRADE_CODE: &str = "{07618386-59AC-4B5C-B4E1-EBE4F8AA182E}";
 const PRODUCT_CODE_CAPACITY: usize = 39;
@@ -36,8 +36,29 @@ pub(crate) fn installed_per_machine_products() -> anyhow::Result<Vec<String>> {
     Ok(products)
 }
 
+pub(crate) fn installed_per_user_directory() -> Option<std::path::PathBuf> {
+    let upgrade_code = wide(UPGRADE_CODE);
+    for index in 0.. {
+        let mut product = [0u16; PRODUCT_CODE_CAPACITY];
+        let result = unsafe {
+            MsiEnumRelatedProductsW(upgrade_code.as_ptr(), 0, index, product.as_mut_ptr())
+        };
+        if result != ERROR_SUCCESS {
+            break;
+        }
+        let product = from_wide(&product);
+        if let Ok(location) = product_install_location(&product) {
+            if !location.as_os_str().is_empty() && !is_program_files_install(&location) {
+                return Some(location);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn uninstall(product_code: &str) -> anyhow::Result<()> {
-    let status = Command::new("msiexec.exe")
+    let msiexec = msiexec_path()?;
+    let status = Command::new(&msiexec)
         .args(["/x", product_code, "/passive", "/norestart"])
         .status()
         .with_context(|| format!("start removal of old Lumia product {product_code}"))?;
@@ -76,7 +97,7 @@ fn is_program_files_install(path: &Path) -> bool {
     .any(|root| path_starts_with_case_insensitive(path, &root))
 }
 
-fn path_starts_with_case_insensitive(path: &Path, root: &Path) -> bool {
+pub(crate) fn path_starts_with_case_insensitive(path: &Path, root: &Path) -> bool {
     let path = path.to_string_lossy().replace('/', "\\").to_lowercase();
     let root = root.to_string_lossy().replace('/', "\\").to_lowercase();
     path == root || path.starts_with(&(root.trim_end_matches('\\').to_owned() + "\\"))

@@ -5,7 +5,49 @@
 //! premultiplied RGBA buffer using the pure-Rust `resvg`/`usvg` stack, without
 //! touching the filesystem or the network.
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::io::Read;
+use std::sync::{Arc, OnceLock};
+
+/// Maximum uncompressed SVG size allowed before parsing (32 MiB).
+const MAX_DECOMPRESSED_SVG_BYTES: usize = 32 * 1024 * 1024;
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+static FONT_DATABASE: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+
+fn cached_font_database() -> Arc<usvg::fontdb::Database> {
+    Arc::clone(FONT_DATABASE.get_or_init(|| {
+        let mut font_database = usvg::fontdb::Database::new();
+        font_database.load_system_fonts();
+        Arc::new(font_database)
+    }))
+}
+
+fn prepare_svg_bytes(data: &[u8]) -> Result<Cow<'_, [u8]>, RenderError> {
+    if data.starts_with(&GZIP_MAGIC) {
+        let mut decoder =
+            flate2::read::GzDecoder::new(data).take((MAX_DECOMPRESSED_SVG_BYTES + 1) as u64);
+        let mut decompressed = Vec::new();
+        decoder
+            .read_to_end(&mut decompressed)
+            .map_err(|error| RenderError::Parse(error.to_string()))?;
+        if decompressed.len() > MAX_DECOMPRESSED_SVG_BYTES {
+            return Err(RenderError::Parse(
+                "compressed SVG exceeds maximum decompressed size".into(),
+            ));
+        }
+        if decompressed.starts_with(&GZIP_MAGIC) {
+            return Err(RenderError::Parse(
+                "nested gzip-compressed SVG is not supported".into(),
+            ));
+        }
+        return Ok(Cow::Owned(decompressed));
+    }
+    if data.len() > MAX_DECOMPRESSED_SVG_BYTES {
+        return Err(RenderError::Parse("SVG exceeds maximum size".into()));
+    }
+    Ok(Cow::Borrowed(data))
+}
 
 /// A rasterized SVG frame with premultiplied alpha.
 #[allow(dead_code)] // used only on Windows, exercised by cross-platform tests
@@ -38,17 +80,17 @@ impl std::error::Error for RenderError {}
 #[allow(dead_code)] // used only on Windows, exercised by cross-platform tests
 pub(crate) fn svg_bytes_to_rgba(data: &[u8], target: u32) -> Result<RenderedSvg, RenderError> {
     let target = target.clamp(16, 512) as f32;
+    let svg_bytes = prepare_svg_bytes(data)?;
 
-    let mut font_database = usvg::fontdb::Database::new();
-    font_database.load_system_fonts();
+    let options = usvg::Options {
+        fontdb: cached_font_database(),
+        // Never load external resources referenced by the SVG: the provider runs
+        // in a shell process and must not perform network or arbitrary file access.
+        resources_dir: None,
+        ..usvg::Options::default()
+    };
 
-    let mut options = usvg::Options::default();
-    options.fontdb = Arc::new(font_database);
-    // Never load external resources referenced by the SVG: the provider runs
-    // in a shell process and must not perform network or arbitrary file access.
-    options.resources_dir = None;
-
-    let tree = usvg::Tree::from_data(data, &options)
+    let tree = usvg::Tree::from_data(&svg_bytes, &options)
         .map_err(|error| RenderError::Parse(error.to_string()))?;
 
     let size = tree.size();
@@ -134,5 +176,53 @@ mod tests {
 
         let rendered = svg_bytes_to_rgba(&compressed, 128).unwrap();
         assert_eq!((rendered.width, rendered.height), (128, 64));
+    }
+
+    #[test]
+    fn rejects_oversized_gzip_svg_bomb() {
+        use std::io::Write;
+
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gzip.write_all(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">")
+            .unwrap();
+        let padding = vec![b' '; 64 * 1024];
+        let mut written = 0usize;
+        while written <= MAX_DECOMPRESSED_SVG_BYTES {
+            gzip.write_all(&padding).unwrap();
+            written += padding.len();
+        }
+        gzip.write_all(b"</svg>").unwrap();
+        let compressed = gzip.finish().unwrap();
+        assert!(
+            compressed.len() < 512 * 1024,
+            "compressed bomb fixture should stay tiny"
+        );
+
+        let error = svg_bytes_to_rgba(&compressed, 128)
+            .err()
+            .expect("oversized svgz should be rejected");
+        assert!(matches!(error, RenderError::Parse(_)));
+    }
+
+    #[test]
+    fn rejects_nested_gzip_svg() {
+        use std::io::Write;
+
+        let mut inner = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        inner.write_all(RED_RECT.as_bytes()).unwrap();
+        let once = inner.finish().unwrap();
+
+        let mut outer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        outer.write_all(&once).unwrap();
+        let twice = outer.finish().unwrap();
+
+        assert!(svg_bytes_to_rgba(&twice, 128).is_err());
+    }
+
+    #[test]
+    fn reuses_cached_font_database() {
+        let first = cached_font_database();
+        let second = cached_font_database();
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

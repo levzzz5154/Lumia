@@ -10,34 +10,42 @@ fn main() {
     let mut stdout = io::stdout();
 
     for line in stdin.lock().lines() {
-        let response = match line {
-            Ok(line) => handle_line(&line),
+        let line = match line {
+            Ok(line) => line,
             Err(error) => {
                 let _ = writeln!(io::stderr(), "failed to read request: {error}");
                 break;
             }
         };
-
-        if let Ok(serialized) = serde_json::to_string(&response) {
-            let _ = writeln!(stdout, "{serialized}");
-            let _ = stdout.flush();
+        let (response, shutdown) = handle_line(&line);
+        if serde_json::to_writer(&mut stdout, &response).is_err()
+            || writeln!(stdout).is_err()
+            || stdout.flush().is_err()
+        {
+            break;
+        }
+        if shutdown {
+            break;
         }
     }
 }
 
-fn handle_line(line: &str) -> JsonRpcResponse {
+fn handle_line(line: &str) -> (JsonRpcResponse, bool) {
     let request: JsonRpcRequest = match serde_json::from_str(line) {
         Ok(request) => request,
         Err(error) => {
-            return JsonRpcResponse::error(
-                lumia_plugin_api::RpcId::Number(0),
-                -32700,
-                format!("parse error: {error}"),
+            return (
+                JsonRpcResponse::error(
+                    lumia_plugin_api::RpcId::Number(0),
+                    -32700,
+                    format!("parse error: {error}"),
+                ),
+                false,
             );
         }
     };
 
-    match request.method.as_str() {
+    let response = match request.method.as_str() {
         "plugin.initialize" => JsonRpcResponse::result(
             request.id,
             json!(InitializeResult {
@@ -62,10 +70,17 @@ fn handle_line(line: &str) -> JsonRpcResponse {
             }),
         ),
         "plugin.shutdown" => {
-            JsonRpcResponse::result(request.id, json!(lumia_plugin_api::EmptyResult::default()))
+            return (
+                JsonRpcResponse::result(
+                    request.id,
+                    json!(lumia_plugin_api::EmptyResult::default()),
+                ),
+                true,
+            );
         }
         method => JsonRpcResponse::error(request.id, -32601, format!("unknown method: {method}")),
-    }
+    };
+    (response, false)
 }
 
 fn manifest() -> PluginManifest {
@@ -84,5 +99,17 @@ fn manifest() -> PluginManifest {
         supported_outputs: vec!["image/png".to_string()],
         contributions: Default::default(),
         assets: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_signals_loop_exit() {
+        let (_, shutdown) =
+            handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"plugin.shutdown","params":{}}"#);
+        assert!(shutdown);
     }
 }

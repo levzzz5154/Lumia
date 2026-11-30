@@ -2,8 +2,12 @@ use std::env;
 use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::slice;
+use std::sync::{Mutex, OnceLock};
 
 use libloading::Library;
+
+static CACHED_BRIDGE: OnceLock<Bridge> = OnceLock::new();
+static BRIDGE_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 const BRIDGE_ABI_VERSION: u32 = 1;
 const STATUS_UNSUPPORTED: i32 = 1;
@@ -131,15 +135,25 @@ pub(crate) struct BridgeImage {
 }
 
 impl Bridge {
+    pub(crate) fn cached() -> Result<&'static Self, BridgeError> {
+        if let Some(bridge) = CACHED_BRIDGE.get() {
+            return Ok(bridge);
+        }
+        let _guard = BRIDGE_INIT_LOCK
+            .lock()
+            .map_err(|_| BridgeError::Unavailable("bridge initialization lock poisoned".into()))?;
+        if let Some(bridge) = CACHED_BRIDGE.get() {
+            return Ok(bridge);
+        }
+        let bridge = Self::load()?;
+        let _ = CACHED_BRIDGE.set(bridge);
+        CACHED_BRIDGE
+            .get()
+            .ok_or_else(|| BridgeError::Unavailable("failed to cache RAW bridge".into()))
+    }
+
     pub(crate) fn load() -> Result<Self, BridgeError> {
-        let path = match env::var_os("LUMIA_RAW_BRIDGE_PATH") {
-            Some(path) => PathBuf::from(path),
-            None => env::current_exe()
-                .map_err(|error| BridgeError::Unavailable(error.to_string()))?
-                .parent()
-                .ok_or_else(|| BridgeError::Unavailable("plugin directory is unavailable".into()))?
-                .join(library_name()),
-        };
+        let path = bridge_path()?;
         Self::load_from(&path)
     }
 
@@ -231,11 +245,7 @@ impl Bridge {
         }
         let expected = usize::try_from(image.width)
             .ok()
-            .and_then(|width| {
-                usize::try_from(image.height)
-                    .ok()
-                    .map(|height| (width, height))
-            })
+            .zip(usize::try_from(image.height).ok())
             .and_then(|(width, height)| width.checked_mul(height))
             .and_then(|pixels| pixels.checked_mul(3));
         let valid = !image.data.is_null()
@@ -284,6 +294,18 @@ impl Bridge {
             .trim_end_matches('\0')
             .to_string()
     }
+}
+
+fn bridge_path() -> Result<PathBuf, BridgeError> {
+    #[cfg(debug_assertions)]
+    if let Some(path) = env::var_os("LUMIA_RAW_BRIDGE_PATH") {
+        return Ok(PathBuf::from(path));
+    }
+    Ok(env::current_exe()
+        .map_err(|error| BridgeError::Unavailable(error.to_string()))?
+        .parent()
+        .ok_or_else(|| BridgeError::Unavailable("plugin directory is unavailable".into()))?
+        .join(library_name()))
 }
 
 fn utf8_path(path: &Path) -> Result<String, BridgeError> {

@@ -1,4 +1,5 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
@@ -6,15 +7,20 @@ use image::{DynamicImage, ImageFormat};
 use jpeg2k::{DecodeParameters, Image};
 use lumia_plugin_api::{DecodePreviewParams, DecodePreviewResult, ImageOutput, PluginErrorKind};
 
-use crate::probe::{probe, read_header, ProbeError};
+use crate::probe::{read_header_from_file, ProbeError, FORMAT_NAME, MAX_INPUT_BYTES};
 
+const MAX_PREVIEW_SIDE: u32 = 4096;
 const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 const MAX_REDUCE_LEVEL: u32 = 8;
 
 pub(crate) fn decode_preview(
     params: DecodePreviewParams,
 ) -> Result<DecodePreviewResult, DecodeError> {
-    if params.max_width == 0 || params.max_height == 0 {
+    if params.max_width == 0
+        || params.max_height == 0
+        || params.max_width > MAX_PREVIEW_SIDE
+        || params.max_height > MAX_PREVIEW_SIDE
+    {
         return Err(DecodeError::InvalidBounds);
     }
     params
@@ -23,7 +29,9 @@ pub(crate) fn decode_preview(
         .filter(|parent| parent.is_dir())
         .ok_or(DecodeError::InvalidOutputPath)?;
 
-    let header = read_header(&params.input.path)?;
+    let mut file = File::open(&params.input.path)?;
+    let file_len = file.metadata()?.len();
+    let header = read_header_from_file(&mut file, file_len)?;
     if header.components > 4 || header.max_precision > 16 {
         return Err(DecodeError::UnsupportedImage);
     }
@@ -34,10 +42,18 @@ pub(crate) fn decode_preview(
         params.max_height,
     );
     validate_decode_budget(&header, reduce)?;
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::with_capacity(file_len.min(MAX_INPUT_BYTES) as usize);
+    file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(DecodeError::ResourceLimit);
+    }
+
     let decode_params = DecodeParameters::new().reduce(reduce).strict(true);
-    let decoded = Image::from_file_with(&params.input.path, decode_params).or_else(|error| {
+    let decoded = Image::from_bytes_with(&bytes, decode_params).or_else(|error| {
         if reduce > 0 && validate_decode_budget(&header, 0).is_ok() {
-            Image::from_file_with(&params.input.path, DecodeParameters::new().strict(true))
+            Image::from_bytes_with(&bytes, DecodeParameters::new().strict(true))
         } else {
             Err(error)
         }
@@ -57,8 +73,12 @@ pub(crate) fn decode_preview(
 
     let partial = partial_path(&params.output_path);
     let write_result = (|| -> Result<(), DecodeError> {
-        let mut file = File::create(&partial)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)?;
         DynamicImage::ImageRgba8(image).write_to(&mut file, ImageFormat::Png)?;
+        file.sync_all()?;
         drop(file);
         std::fs::rename(&partial, &params.output_path)?;
         Ok(())
@@ -75,7 +95,7 @@ pub(crate) fn decode_preview(
         },
         width,
         height,
-        format_name: probe(&params.input.path)?.format_name,
+        format_name: Some(FORMAT_NAME.to_string()),
     })
 }
 
@@ -125,12 +145,12 @@ fn partial_path(output: &Path) -> PathBuf {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("preview.png");
-    output.with_file_name(format!("{file_name}.part"))
+    output.with_file_name(format!("{file_name}.{}.part", uuid::Uuid::now_v7()))
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DecodeError {
-    #[error("preview bounds must be greater than zero")]
+    #[error("preview bounds must be between 1 and {MAX_PREVIEW_SIDE} pixels")]
     InvalidBounds,
     #[error("preview output directory is unavailable")]
     InvalidOutputPath,
@@ -171,6 +191,7 @@ mod tests {
     use lumia_plugin_api::ImagePath;
 
     use super::*;
+    use crate::probe::read_header;
 
     const JP2_FIXTURE: &[u8] = &[
         0x00, 0x00, 0x00, 0x0c, 0x6a, 0x50, 0x20, 0x20, 0x0d, 0x0a, 0x87, 0x0a, 0x00, 0x00, 0x00,
@@ -247,7 +268,36 @@ mod tests {
         .unwrap();
 
         assert_eq!((result.width, result.height), (2, 1));
+        assert_eq!(result.format_name.as_deref(), Some(FORMAT_NAME));
         assert_eq!(image::open(output).unwrap().dimensions(), (2, 1));
+        assert!(std::fs::read_dir(&dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".part")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_preview_bounds() {
+        let dir = temp_dir();
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("input.jp2");
+        let output = dir.join("preview.png");
+        std::fs::write(&input, JP2_FIXTURE).unwrap();
+
+        let err = decode_preview(DecodePreviewParams {
+            input: ImagePath {
+                path: input,
+                media_type: None,
+            },
+            output_path: output.clone(),
+            max_width: MAX_PREVIEW_SIDE + 1,
+            max_height: 16,
+        })
+        .unwrap_err();
+        assert!(matches!(err, DecodeError::InvalidBounds));
+        assert!(!output.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

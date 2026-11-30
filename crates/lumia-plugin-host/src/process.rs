@@ -1,5 +1,8 @@
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -15,12 +18,39 @@ use serde::{de::DeserializeOwned, Serialize};
 
 use crate::{PluginHostError, Result};
 mod interruptible;
+#[cfg(test)]
+mod tests;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
 const CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const TASK_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Explicit allowlist of essential OS runtime variables forwarded into child
+/// plugin processes. Dynamic-linker injection vars (`LD_PRELOAD`,
+/// `DYLD_INSERT_LIBRARIES`), Lumia dev overrides (`LUMIA_RAW_BRIDGE_PATH`,
+/// `LUMIA_PLUGIN_DEV_DIR`), and host credentials are intentionally excluded.
+const ALLOWED_PLUGIN_ENV_VARS: &[&str] = &[
+    "PATH",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "XDG_RUNTIME_DIR",
+    "XDG_CACHE_HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "NUMBER_OF_PROCESSORS",
+];
 
 pub struct PluginProcess {
     child: Child,
@@ -78,7 +108,10 @@ impl PluginProcess {
 
     pub fn initialize_for(&mut self, expected: &PluginManifest) -> Result<InitializeResult> {
         let result = self.initialize()?;
-        validate_initialize(expected, &result)?;
+        if let Err(error) = validate_initialize(expected, &result) {
+            self.terminate();
+            return Err(error);
+        }
         Ok(result)
     }
 
@@ -107,8 +140,7 @@ impl PluginProcess {
         let request = JsonRpcRequest::new(id.clone(), method, params);
         let mut line = serde_json::to_string(&request).map_err(PluginHostError::Serialize)?;
         line.push('\n');
-        self.stdin.write_all(line.as_bytes())?;
-        self.stdin.flush()?;
+        self.write_request_line(&line)?;
 
         let response_line = match self.responses.recv_timeout(timeout) {
             Ok(Ok(line)) => line,
@@ -167,6 +199,18 @@ impl PluginProcess {
         }
     }
 
+    pub(super) fn write_request_line(&mut self, line: &str) -> Result<()> {
+        if let Err(error) = self
+            .stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stdin.flush())
+        {
+            self.terminate();
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     pub fn child_id(&self) -> u32 {
         self.child.id()
     }
@@ -191,16 +235,40 @@ impl Drop for PluginProcess {
     }
 }
 
-#[cfg(windows)]
 fn configure_plugin_command(command: &mut Command) {
-    command.creation_flags(CREATE_NO_WINDOW);
+    configure_plugin_command_with_env(command, |key| std::env::var_os(key));
 }
 
-#[cfg(not(windows))]
-fn configure_plugin_command(_: &mut Command) {}
+fn configure_plugin_command_with_env(
+    command: &mut Command,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) {
+    command.env_clear();
+    for key in ALLOWED_PLUGIN_ENV_VARS {
+        if let Some(value) = lookup(key) {
+            command.env(key, value);
+        }
+    }
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    command.process_group(0);
+}
 
 fn terminate_child(child: &mut Child) {
     if child.try_wait().ok().flatten().is_none() {
+        #[cfg(unix)]
+        if let Ok(pid) = i32::try_from(child.id()) {
+            if pid > 0 {
+                // SAFETY: The child was spawned into its own process group
+                // (`process_group(0)`), and has not yet been reaped so its PID
+                // cannot be recycled. Sending `SIGKILL` to `-pid` terminates
+                // the plugin and any subprocesses it spawned.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -283,6 +351,11 @@ pub fn validate_initialize(expected: &PluginManifest, result: &InitializeResult)
             return Err(PluginHostError::MissingCapability(*capability));
         }
     }
+    for permission in &result.manifest.permissions {
+        if !expected.permissions.contains(permission) {
+            return Err(PluginHostError::UndeclaredPermission(permission.clone()));
+        }
+    }
     Ok(())
 }
 
@@ -332,87 +405,4 @@ pub fn validate_supported_extensions(manifest: &PluginManifest) -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use lumia_plugin_api::{
-        InitializeParams, InitializeResult, PluginCapability, PluginManifest, PluginPermission,
-        PROTOCOL_VERSION,
-    };
-
-    #[test]
-    fn initialize_params_serialize_protocol_version() {
-        let value = serde_json::to_value(InitializeParams::default()).unwrap();
-        assert_eq!(value["protocol_version"], PROTOCOL_VERSION);
-    }
-
-    fn manifest() -> PluginManifest {
-        PluginManifest {
-            id: "lumia.photoshop".to_string(),
-            name: "Photoshop".to_string(),
-            version: "0.1.0".to_string(),
-            entry: "lumia-plugin-photoshop".into(),
-            capabilities: vec![PluginCapability::Probe, PluginCapability::DecodePreview],
-            permissions: vec![
-                PluginPermission::ReadInputPath,
-                PluginPermission::WriteTemporaryOutput,
-            ],
-            supported_inputs: vec!["image/vnd.adobe.photoshop".to_string()],
-            supported_extensions: vec!["psd".to_string(), "psb".to_string()],
-            supported_outputs: vec!["image/png".to_string()],
-            contributions: Default::default(),
-            assets: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn initialize_validation_rejects_protocol_mismatch() {
-        let expected = manifest();
-        let result = InitializeResult {
-            protocol_version: PROTOCOL_VERSION + 1,
-            manifest: expected.clone(),
-        };
-
-        assert!(validate_initialize(&expected, &result).is_err());
-    }
-
-    #[test]
-    fn preview_validation_requires_declared_permissions() {
-        let mut manifest = manifest();
-        manifest.permissions.clear();
-
-        assert!(validate_decode_preview_manifest(&manifest).is_err());
-    }
-
-    #[test]
-    fn response_reader_enforces_line_limit() {
-        let mut valid = std::io::Cursor::new(b"{\"ok\":true}\n".as_slice());
-        assert_eq!(
-            read_bounded_line(&mut valid, 32).unwrap().as_deref(),
-            Some("{\"ok\":true}\n")
-        );
-
-        let mut oversized = std::io::Cursor::new(b"123456\n".as_slice());
-        assert!(read_bounded_line(&mut oversized, 4).is_err());
-    }
-
-    #[test]
-    fn decoder_extensions_are_lowercase_unique_and_bounded() {
-        let valid = manifest();
-        validate_decode_preview_manifest(&valid).unwrap();
-
-        let mut uppercase = valid.clone();
-        uppercase.supported_extensions = vec!["DNG".into()];
-        assert!(validate_decode_preview_manifest(&uppercase).is_err());
-
-        let mut dotted = valid.clone();
-        dotted.supported_extensions = vec![".dng".into()];
-        assert!(validate_decode_preview_manifest(&dotted).is_err());
-
-        let mut duplicate = valid;
-        duplicate.supported_extensions = vec!["dng".into(), "dng".into()];
-        assert!(validate_decode_preview_manifest(&duplicate).is_err());
-    }
 }

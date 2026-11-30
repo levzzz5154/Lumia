@@ -46,9 +46,26 @@ pub enum PluginCapability {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginPermission {
+    /// Allows the plugin to read input image files designated by the host.
     ReadInputPath,
+    /// Allows the plugin to write preview or conversion outputs to a
+    /// host-designated temporary path.
     WriteTemporaryOutput,
+    /// Declares that the plugin requires outbound network access.
+    ///
+    /// **Security note:** OS-level network/socket sandboxing (e.g. seccomp,
+    /// Seatbelt, or AppContainer) is not yet implemented by `lumia-plugin-host`.
+    /// This permission is currently a manifest declaration enforced during host
+    /// initialization and surfaced for user review; do not rely on the absence
+    /// of this permission alone to prevent an untrusted binary from opening
+    /// sockets.
     Network,
+    /// Declares that the plugin requires a named secret from host configuration.
+    ///
+    /// **Security note:** `lumia-plugin-host` clears the inherited environment
+    /// to an explicit OS runtime allowlist when spawning plugins and rejects
+    /// undeclared permissions during initialization, but OS-level socket and
+    /// filesystem sandboxing is not yet implemented by the host.
     ReadConfigSecret(String),
 }
 

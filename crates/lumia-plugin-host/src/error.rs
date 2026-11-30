@@ -39,6 +39,8 @@ pub enum PluginHostError {
     MissingCapability(PluginCapability),
     #[error("plugin does not declare required permission {0:?}")]
     MissingPermission(PluginPermission),
+    #[error("plugin requested undeclared permission {0:?}")]
+    UndeclaredPermission(PluginPermission),
     #[error("invalid plugin manifest: {0}")]
     InvalidManifest(String),
     #[error("invalid plugin UI model: {0}")]

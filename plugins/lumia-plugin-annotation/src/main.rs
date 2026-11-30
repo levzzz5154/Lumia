@@ -1,18 +1,21 @@
 use std::io::{self, BufRead, Write};
 
 use lumia_plugin_api::{
-    CanvasOperationCommittedParams, CanvasToolContribution, CanvasToolKind, CanvasToolSettings,
-    CanvasToolState, CapabilitiesResult, CommandContribution, EmptyResult, InitializeResult,
-    JsonRpcRequest, JsonRpcResponse, MenuContribution, PanelContribution, PluginCapability,
-    PluginContributions, PluginIcon, PluginManifest, UiActivateParams, UiEventParams,
-    UiSessionResult, UiUpdateResult, UiValue, PROTOCOL_VERSION,
+    CanvasOperation, CanvasOperationCommittedParams, CanvasToolContribution, CanvasToolKind,
+    CanvasToolSettings, CanvasToolState, CapabilitiesResult, CommandContribution, EmptyResult,
+    InitializeResult, JsonRpcRequest, JsonRpcResponse, MenuContribution, PanelContribution,
+    PluginCapability, PluginContributions, PluginIcon, PluginManifest, RpcId, UiActivateParams,
+    UiEventParams, UiSessionResult, UiUpdateResult, UiValue, PROTOCOL_VERSION,
 };
 use serde_json::json;
 
 const SESSION_ID: &str = "annotation-session";
+const MAX_RPC_REQUEST_BYTES: usize = 1024 * 1024;
 
 mod panel;
 mod sizing;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tool {
@@ -37,6 +40,8 @@ struct AnnotationState {
     badge_size: f32,
     color: String,
     opacity: f32,
+    annotation_count: usize,
+    redo_depth: usize,
 }
 
 impl Default for AnnotationState {
@@ -48,23 +53,49 @@ impl Default for AnnotationState {
             badge_size: 24.0,
             color: "#ff3b30".to_string(),
             opacity: 1.0,
+            annotation_count: 0,
+            redo_depth: 0,
         }
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Line(String),
+    Oversized,
+    Eof,
+}
+
 fn main() {
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout();
     let mut state = AnnotationState::default();
+    run_session(&mut reader, &mut stdout, &mut state, MAX_RPC_REQUEST_BYTES);
+}
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
-            break;
+fn run_session(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    state: &mut AnnotationState,
+    max_line_bytes: usize,
+) {
+    loop {
+        let (response, shutdown) = match read_bounded_line(reader, max_line_bytes) {
+            Ok(BoundedLine::Line(line)) => handle_line(&line, state),
+            Ok(BoundedLine::Oversized) => (
+                JsonRpcResponse::error(
+                    RpcId::Number(0),
+                    -32600,
+                    "request exceeds maximum size limit",
+                ),
+                false,
+            ),
+            Ok(BoundedLine::Eof) | Err(_) => break,
         };
-        let (response, shutdown) = handle_line(&line, &mut state);
-        if serde_json::to_writer(&mut stdout, &response).is_err()
-            || writeln!(stdout).is_err()
-            || stdout.flush().is_err()
+        if serde_json::to_writer(&mut *writer, &response).is_err()
+            || writeln!(writer).is_err()
+            || writer.flush().is_err()
         {
             break;
         }
@@ -74,16 +105,56 @@ fn main() {
     }
 }
 
+fn read_bounded_line(reader: &mut impl BufRead, maximum_bytes: usize) -> io::Result<BoundedLine> {
+    let mut bytes = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if oversized {
+                return Ok(BoundedLine::Oversized);
+            }
+            if bytes.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        let newline_pos = available.iter().position(|byte| *byte == b'\n');
+        let take = newline_pos.map_or(available.len(), |pos| pos + 1);
+        if !oversized {
+            if bytes.len().saturating_add(take) > maximum_bytes {
+                oversized = true;
+                bytes.clear();
+                bytes.shrink_to_fit();
+            } else {
+                bytes.extend_from_slice(&available[..take]);
+            }
+        }
+        reader.consume(take);
+        if newline_pos.is_some() {
+            break;
+        }
+    }
+    if oversized {
+        return Ok(BoundedLine::Oversized);
+    }
+    if bytes.ends_with(b"\n") {
+        bytes.pop();
+        if bytes.ends_with(b"\r") {
+            bytes.pop();
+        }
+    }
+    String::from_utf8(bytes)
+        .map(BoundedLine::Line)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 fn handle_line(line: &str, state: &mut AnnotationState) -> (JsonRpcResponse, bool) {
     let request: JsonRpcRequest = match serde_json::from_str(line) {
         Ok(request) => request,
         Err(error) => {
             return (
-                JsonRpcResponse::error(
-                    lumia_plugin_api::RpcId::Number(0),
-                    -32700,
-                    format!("parse error: {error}"),
-                ),
+                JsonRpcResponse::error(RpcId::Number(0), -32700, format!("parse error: {error}")),
                 false,
             );
         }
@@ -110,6 +181,8 @@ fn handle_line(line: &str, state: &mut AnnotationState) -> (JsonRpcResponse, boo
                     params.document.width,
                     params.document.height,
                 );
+                state.annotation_count = 0;
+                state.redo_depth = 0;
                 JsonRpcResponse::result(
                     request.id,
                     json!(UiSessionResult {
@@ -137,12 +210,17 @@ fn handle_line(line: &str, state: &mut AnnotationState) -> (JsonRpcResponse, boo
         "canvas.operation_committed" => {
             match serde_json::from_value::<CanvasOperationCommittedParams>(request.params) {
                 Ok(params) if params.session_id == SESSION_ID => {
+                    apply_canvas_operation(state, &params.operation);
                     JsonRpcResponse::result(request.id, json!(EmptyResult::default()))
                 }
                 _ => JsonRpcResponse::error(request.id, -32602, "invalid canvas operation"),
             }
         }
-        "ui.close" => JsonRpcResponse::result(request.id, json!(EmptyResult::default())),
+        "ui.close" => {
+            state.annotation_count = 0;
+            state.redo_depth = 0;
+            JsonRpcResponse::result(request.id, json!(EmptyResult::default()))
+        }
         "plugin.shutdown" => {
             return (
                 JsonRpcResponse::result(request.id, json!(EmptyResult::default())),
@@ -159,6 +237,35 @@ fn apply_image_dimension_defaults(state: &mut AnnotationState, width: u32, heigh
     state.font_size = defaults.font_size;
     state.stroke_width = defaults.stroke_width;
     state.badge_size = defaults.badge_size;
+}
+
+fn apply_canvas_operation(state: &mut AnnotationState, operation: &CanvasOperation) {
+    match operation {
+        CanvasOperation::TextPlaced { .. }
+        | CanvasOperation::RectanglePlaced { .. }
+        | CanvasOperation::StepPlaced { .. } => {
+            state.annotation_count = state.annotation_count.saturating_add(1);
+            state.redo_depth = 0;
+        }
+        CanvasOperation::Undo => {
+            if state.annotation_count > 0 {
+                state.annotation_count -= 1;
+                state.redo_depth = state.redo_depth.saturating_add(1);
+            }
+        }
+        CanvasOperation::Redo => {
+            if state.redo_depth > 0 {
+                state.redo_depth -= 1;
+                state.annotation_count = state.annotation_count.saturating_add(1);
+            }
+        }
+        CanvasOperation::Cleared => {
+            if state.annotation_count > 0 {
+                state.redo_depth = state.annotation_count;
+                state.annotation_count = 0;
+            }
+        }
+    }
 }
 
 fn apply_event(state: &mut AnnotationState, event: &UiEventParams) {
@@ -284,180 +391,5 @@ fn executable_name() -> &'static str {
         "lumia-plugin-annotation.exe"
     } else {
         "lumia-plugin-annotation"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use lumia_plugin_api::{PanelControl, PanelModel, RpcId};
-
-    fn event(control_id: &str, value: UiValue) -> UiEventParams {
-        UiEventParams {
-            session_id: SESSION_ID.to_string(),
-            control_id: control_id.to_string(),
-            value,
-        }
-    }
-
-    fn find_slider<'a>(panel: &'a PanelModel, id: &str) -> Option<&'a PanelControl> {
-        panel
-            .sections
-            .iter()
-            .flat_map(|section| section.controls.iter())
-            .find(|control| control.id() == id)
-    }
-    #[test]
-    fn panel_events_update_bounded_marker_state() {
-        let mut state = AnnotationState::default();
-        apply_event(&mut state, &event("font_size", UiValue::Number(500.0)));
-        assert_eq!(state.font_size, 256.0);
-        apply_event(&mut state, &event("font_size", UiValue::Number(12.0)));
-        assert_eq!(state.font_size, 12.0);
-        apply_event(&mut state, &event("opacity", UiValue::Number(2.0)));
-        assert_eq!(state.opacity, 1.0);
-
-        let panel = panel::panel_model(&state);
-        assert!(matches!(
-            find_slider(&panel, "font_size"),
-            Some(PanelControl::Slider { value: 12.0, .. })
-        ));
-    }
-    #[test]
-    fn tool_select_switches_canvas_settings_variant() {
-        let mut state = AnnotationState::default();
-        apply_event(
-            &mut state,
-            &event("tool", UiValue::String("rectangle".to_string())),
-        );
-        assert!(matches!(
-            canvas_state(&state).settings,
-            CanvasToolSettings::Rectangle { .. }
-        ));
-        assert_eq!(canvas_state(&state).tool_id, "annotation.rectangle");
-
-        apply_event(
-            &mut state,
-            &event("tool", UiValue::String("numbered_step".to_string())),
-        );
-        assert!(matches!(
-            canvas_state(&state).settings,
-            CanvasToolSettings::NumberedStep { size: 24.0, .. }
-        ));
-        assert_eq!(canvas_state(&state).tool_id, "annotation.numbered_step");
-    }
-    #[test]
-    fn panel_controls_adapt_to_the_selected_tool() {
-        let mut state = AnnotationState::default();
-        apply_event(
-            &mut state,
-            &event("tool", UiValue::String("rectangle".to_string())),
-        );
-        let panel = panel::panel_model(&state);
-        assert!(find_slider(&panel, "stroke_width").is_some());
-        assert!(find_slider(&panel, "font_size").is_none());
-        assert!(find_slider(&panel, "badge_size").is_none());
-
-        apply_event(
-            &mut state,
-            &event("tool", UiValue::String("numbered_step".to_string())),
-        );
-        let panel = panel::panel_model(&state);
-        assert!(find_slider(&panel, "badge_size").is_some());
-        assert!(find_slider(&panel, "stroke_width").is_none());
-    }
-    #[test]
-    fn manifest_declares_three_canvas_tools_and_no_assets() {
-        let manifest = manifest();
-        assert!(manifest
-            .capabilities
-            .contains(&PluginCapability::UiContributions));
-        assert!(manifest
-            .capabilities
-            .contains(&PluginCapability::CanvasOverlay));
-        assert_eq!(manifest.contributions.canvas_tools.len(), 3);
-        assert!(manifest.assets.is_empty());
-    }
-
-    fn activate_line(width: u32, height: u32) -> String {
-        serde_json::to_string(&JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: RpcId::Number(1),
-            method: "ui.activate".to_string(),
-            params: json!({
-                "contribution_id": "annotation.panel",
-                "document": {
-                    "document_id": "doc",
-                    "width": width,
-                    "height": height,
-                    "rotation_quarter_turns": 0,
-                },
-            }),
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn ui_activate_applies_image_sized_defaults() {
-        let mut state = AnnotationState::default();
-        let (response, _) = handle_line(&activate_line(8000, 6000), &mut state);
-
-        let session: UiSessionResult =
-            serde_json::from_value(response.result.expect("activation should succeed")).unwrap();
-        assert!(matches!(
-            session.canvas.expect("canvas should be present").settings,
-            CanvasToolSettings::Text {
-                font_size: 96.0,
-                ..
-            }
-        ));
-        assert_eq!(state.stroke_width, 16.0);
-        assert_eq!(state.badge_size, 80.0);
-
-        let panel = panel::panel_model(&state);
-        assert!(matches!(
-            find_slider(&panel, "font_size"),
-            Some(PanelControl::Slider { value: 96.0, .. })
-        ));
-    }
-
-    #[test]
-    fn ui_activate_rejects_unknown_contribution() {
-        let mut state = AnnotationState::default();
-        let line = serde_json::to_string(&JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: RpcId::Number(1),
-            method: "ui.activate".to_string(),
-            params: json!({
-                "contribution_id": "other.panel",
-                "document": {
-                    "document_id": "doc",
-                    "width": 8000,
-                    "height": 6000,
-                    "rotation_quarter_turns": 0,
-                },
-            }),
-        })
-        .unwrap();
-        let (response, _) = handle_line(&line, &mut state);
-
-        assert_eq!(
-            response.error.map(|error| error.code),
-            Some(-32602),
-            "unknown panel should be rejected"
-        );
-        assert_eq!(state.font_size, 24.0);
-        assert_eq!(state.stroke_width, 4.0);
-        assert_eq!(state.badge_size, 24.0);
-    }
-
-    #[test]
-    fn user_slider_adjustment_overrides_adaptive_defaults() {
-        let mut state = AnnotationState::default();
-        handle_line(&activate_line(8000, 6000), &mut state);
-        assert_eq!(state.font_size, 96.0);
-
-        apply_event(&mut state, &event("font_size", UiValue::Number(40.0)));
-        assert_eq!(state.font_size, 40.0);
     }
 }

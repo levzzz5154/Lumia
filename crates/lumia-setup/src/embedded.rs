@@ -1,4 +1,9 @@
-use std::{fs, path::PathBuf, ptr, slice};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Component, Path, PathBuf},
+    ptr, slice,
+};
 
 use anyhow::{bail, Context as _};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -14,22 +19,32 @@ pub(crate) struct ExtractedMsi {
 
 impl ExtractedMsi {
     pub(crate) fn extract(resource_id: u16, file_name: &str) -> anyhow::Result<Self> {
+        validate_file_name(file_name)?;
         let bytes = embedded_resource(resource_id)?;
-        let directory = std::env::temp_dir().join(format!(
-            "LumiaSetup-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-        ));
-        fs::create_dir_all(&directory).context("create the Setup temporary directory")?;
+        let directory = std::env::temp_dir().join(format!("LumiaSetup-{}", uuid::Uuid::now_v7()));
+        // Require creating a fresh exclusive directory so a pre-planted
+        // symlink or reparse point at a predictable path fails closed.
+        fs::create_dir(&directory).context("create the Setup temporary directory")?;
         let path = directory.join(file_name);
-        fs::write(&path, bytes).context("extract the embedded Lumia MSI")?;
+        let write_result = (|| -> anyhow::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .context("create the embedded Lumia MSI file")?;
+            file.write_all(bytes)
+                .context("extract the embedded Lumia MSI")?;
+            file.sync_all().context("flush the embedded Lumia MSI")?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_dir_all(&directory);
+            return Err(error);
+        }
         Ok(Self { directory, path })
     }
 
-    pub(crate) fn path(&self) -> &std::path::Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -37,6 +52,14 @@ impl ExtractedMsi {
 impl Drop for ExtractedMsi {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn validate_file_name(file_name: &str) -> anyhow::Result<()> {
+    let mut components = Path::new(file_name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => bail!("invalid embedded MSI file name"),
     }
 }
 

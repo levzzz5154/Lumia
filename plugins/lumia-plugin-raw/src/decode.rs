@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
@@ -19,7 +19,7 @@ const MAX_DECODED_BYTES: usize = 512 * 1024 * 1024;
 
 pub(crate) fn probe(path: &Path) -> Result<ProbeResult, RawError> {
     validate_input(path)?;
-    let result = Bridge::load()?.probe(path)?;
+    let result = Bridge::cached()?.probe(path)?;
     if result.width == 0 || result.height == 0 {
         return Err(RawError::CorruptImage);
     }
@@ -36,7 +36,7 @@ pub(crate) fn probe(path: &Path) -> Result<ProbeResult, RawError> {
 pub(crate) fn decode_preview(params: DecodePreviewParams) -> Result<DecodePreviewResult, RawError> {
     validate_input(&params.input.path)?;
     validate_output(&params.output_path, params.max_width, params.max_height)?;
-    let decoded = Bridge::load()?.decode(&params.input.path)?;
+    let decoded = Bridge::cached()?.decode(&params.input.path)?;
     if decoded.pixels_rgb8.len() > MAX_DECODED_BYTES {
         return Err(RawError::ResourceLimit);
     }
@@ -53,7 +53,7 @@ pub(crate) fn decode_preview(params: DecodePreviewParams) -> Result<DecodePrevie
     } else {
         image::imageops::resize(&image, width, height, FilterType::Triangle)
     };
-    write_png_atomic(&image, &params.output_path)?;
+    write_png_atomic(image, &params.output_path)?;
     Ok(DecodePreviewResult {
         output: ImageOutput {
             path: params.output_path,
@@ -137,12 +137,17 @@ fn bounded_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) 
     )
 }
 
-fn write_png_atomic(image: &RgbImage, output: &Path) -> Result<(), RawError> {
+fn write_png_atomic(image: RgbImage, output: &Path) -> Result<(), RawError> {
     let partial = partial_path(output);
     let result = (|| {
-        let mut file = File::create(&partial)?;
-        DynamicImage::ImageRgb8(image.clone()).write_to(&mut file, ImageFormat::Png)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)?;
+        DynamicImage::ImageRgb8(image).write_to(&mut file, ImageFormat::Png)?;
         file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
         if output.exists() {
             std::fs::remove_file(output)?;
         }
@@ -227,7 +232,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("preview.png");
         let image = RgbImage::from_pixel(4, 2, image::Rgb([10, 20, 30]));
-        write_png_atomic(&image, &output).unwrap();
+        write_png_atomic(image, &output).unwrap();
         let decoded = image::open(output).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (4, 2));
         assert!(directory.path().read_dir().unwrap().all(|entry| !entry

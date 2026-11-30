@@ -1,7 +1,7 @@
-pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_SIDE: u32 = 100_000;
-const MAX_PIXELS: u64 = 500_000_000;
-const HEADER_LEN: usize = 26;
+pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SIDE: u32 = 32_768;
+const MAX_PIXELS: u64 = 128_000_000;
+pub(crate) const HEADER_LEN: usize = 26;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PhotoshopKind {

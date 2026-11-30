@@ -55,9 +55,17 @@ fn build_windows_resources() {
 
 #[cfg(windows)]
 fn resource_path(path: &std::ffi::OsStr) -> String {
-    std::path::Path::new(path)
+    let canonical = std::path::Path::new(path)
         .canonicalize()
-        .expect("embedded MSI path does not exist")
-        .to_string_lossy()
-        .replace('\\', "\\\\")
+        .expect("embedded MSI path does not exist");
+    strip_verbatim_prefix(&canonical.to_string_lossy()).replace('\\', "\\\\")
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    }
 }

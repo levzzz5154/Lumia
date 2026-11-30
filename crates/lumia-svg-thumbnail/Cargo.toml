@@ -12,11 +12,13 @@ name = "lumia_svg_thumbnail"
 crate-type = ["cdylib"]
 
 [dependencies]
-# Pin to the same 0.46 line already pulled in by the gpui dependency, so no
-# new resvg/usvg copy enters the lockfile. Default features cover text
-# rendering (system-fonts), embedded raster images, and gzip'd SVG parsing.
-resvg = "0.46"
-usvg = "0.46"
+# Pin to the same 0.48 line already pulled in by the gpui-ce dependency, so no
+# duplicate resvg/usvg copy enters the lockfile. Default features cover text
+# rendering (system-fonts) and embedded raster images; `.svgz` gzip input is
+# decompressed with an explicit byte cap via `flate2` before parsing.
+flate2.workspace = true
+resvg = "0.48"
+usvg = "0.48"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

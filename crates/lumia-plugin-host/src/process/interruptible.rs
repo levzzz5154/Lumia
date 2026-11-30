@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
@@ -35,8 +34,7 @@ impl PluginProcess {
         let request = JsonRpcRequest::new(id.clone(), method, params);
         let mut line = serde_json::to_string(&request).map_err(PluginHostError::Serialize)?;
         line.push('\n');
-        self.stdin.write_all(line.as_bytes())?;
-        self.stdin.flush()?;
+        self.write_request_line(&line)?;
 
         let deadline = Instant::now() + timeout;
         let response_line = loop {

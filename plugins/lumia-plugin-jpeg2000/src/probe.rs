@@ -8,6 +8,8 @@ const JP2_SIGNATURE: [u8; 12] = [
     0x00, 0x00, 0x00, 0x0c, b'j', b'P', b' ', b' ', 0x0d, 0x0a, 0x87, 0x0a,
 ];
 const MAX_HEADER_SCAN: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const FORMAT_NAME: &str = "JPEG 2000";
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Jpeg2000Header {
@@ -21,7 +23,7 @@ pub(crate) fn probe(path: &Path) -> Result<ProbeResult, ProbeError> {
     let header = read_header(path)?;
     Ok(ProbeResult {
         can_decode: true,
-        format_name: Some("JPEG 2000".to_string()),
+        format_name: Some(FORMAT_NAME.to_string()),
         width: Some(header.width),
         height: Some(header.height),
         is_hdr: header.max_precision > 8,
@@ -32,17 +34,27 @@ pub(crate) fn probe(path: &Path) -> Result<ProbeResult, ProbeError> {
 pub(crate) fn read_header(path: &Path) -> Result<Jpeg2000Header, ProbeError> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
+    read_header_from_file(&mut file, file_len)
+}
+
+pub(crate) fn read_header_from_file(
+    file: &mut File,
+    file_len: u64,
+) -> Result<Jpeg2000Header, ProbeError> {
+    if file_len > MAX_INPUT_BYTES {
+        return Err(ProbeError::ResourceLimit);
+    }
     let mut prefix = [0_u8; 12];
     file.read_exact(&mut prefix)?;
     let codestream_offset = if prefix.starts_with(&[0xff, 0x4f]) {
         0
     } else if prefix == JP2_SIGNATURE {
-        find_jp2_codestream(&mut file, file_len)?
+        find_jp2_codestream(file, file_len)?
     } else {
         return Err(ProbeError::UnsupportedSignature);
     };
     file.seek(SeekFrom::Start(codestream_offset))?;
-    parse_siz(&mut file)
+    parse_siz(file)
 }
 
 fn find_jp2_codestream(file: &mut File, file_len: u64) -> Result<u64, ProbeError> {

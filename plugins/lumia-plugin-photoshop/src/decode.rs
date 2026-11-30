@@ -1,4 +1,5 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use ag_psd::psd::ReadOptions;
@@ -6,13 +7,19 @@ use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use lumia_plugin_api::{DecodePreviewParams, DecodePreviewResult, ImageOutput, PluginErrorKind};
 
-use crate::header::PhotoshopHeader;
-use crate::probe::{probe, ProbeError};
+use crate::header::{HeaderError, PhotoshopHeader, HEADER_LEN, MAX_FILE_BYTES};
+use crate::probe::ProbeError;
+
+const MAX_PREVIEW_SIDE: u32 = 4096;
 
 pub(crate) fn decode_preview(
     params: DecodePreviewParams,
 ) -> Result<DecodePreviewResult, DecodeError> {
-    if params.max_width == 0 || params.max_height == 0 {
+    if params.max_width == 0
+        || params.max_height == 0
+        || params.max_width > MAX_PREVIEW_SIDE
+        || params.max_height > MAX_PREVIEW_SIDE
+    {
         return Err(DecodeError::InvalidBounds);
     }
     params
@@ -21,11 +28,24 @@ pub(crate) fn decode_preview(
         .filter(|parent| parent.is_dir())
         .ok_or(DecodeError::InvalidOutputPath)?;
 
-    let probe_result = probe(&params.input.path)?;
-    let bytes = std::fs::read(&params.input.path)?;
-    let header = PhotoshopHeader::parse(&bytes, bytes.len() as u64).map_err(ProbeError::from)?;
-    if header.depth == 32 || !matches!(header.color_mode, 0 | 1 | 2 | 3) {
+    let mut file = File::open(&params.input.path)?;
+    let file_len = file.metadata()?.len();
+    if file_len > MAX_FILE_BYTES {
+        return Err(ProbeError::Header(HeaderError::ResourceLimit).into());
+    }
+    let mut header_bytes = [0_u8; HEADER_LEN];
+    file.read_exact(&mut header_bytes)?;
+    let header = PhotoshopHeader::parse(&header_bytes, file_len).map_err(ProbeError::from)?;
+    if header.depth == 32 || !matches!(header.color_mode, 0..=3) {
         return Err(DecodeError::UnsupportedDocument);
+    }
+
+    let mut bytes = Vec::with_capacity(file_len.min(MAX_FILE_BYTES) as usize);
+    bytes.extend_from_slice(&header_bytes);
+    let remaining_limit = MAX_FILE_BYTES.saturating_sub(HEADER_LEN as u64) + 1;
+    file.take(remaining_limit).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(ProbeError::Header(HeaderError::ResourceLimit).into());
     }
 
     let document = ag_psd::read_psd(
@@ -67,8 +87,12 @@ pub(crate) fn decode_preview(
 
     let partial = partial_path(&params.output_path);
     let write_result = (|| -> Result<(), DecodeError> {
-        let mut file = File::create(&partial)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)?;
         DynamicImage::ImageRgba8(image).write_to(&mut file, ImageFormat::Png)?;
+        file.sync_all()?;
         drop(file);
         std::fs::rename(&partial, &params.output_path)?;
         Ok(())
@@ -85,7 +109,7 @@ pub(crate) fn decode_preview(
         },
         width,
         height,
-        format_name: probe_result.format_name,
+        format_name: Some(header.kind.name().to_string()),
     })
 }
 
@@ -110,12 +134,12 @@ pub(crate) fn partial_path(output: &Path) -> PathBuf {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("preview.png");
-    output.with_file_name(format!("{file_name}.part"))
+    output.with_file_name(format!("{file_name}.{}.part", uuid::Uuid::now_v7()))
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DecodeError {
-    #[error("preview bounds must be greater than zero")]
+    #[error("preview bounds must be between 1 and {MAX_PREVIEW_SIDE} pixels")]
     InvalidBounds,
     #[error("preview output directory is unavailable")]
     InvalidOutputPath,
@@ -265,7 +289,35 @@ mod tests {
         })
         .is_err());
         assert!(!output.exists());
-        assert!(!partial_path(&output).exists());
+        assert!(std::fs::read_dir(&dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".part")));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_preview_bounds() {
+        let dir = temp_dir();
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("input.psd");
+        let output = dir.join("preview.png");
+        std::fs::write(&input, fixture(false)).unwrap();
+
+        let err = decode_preview(DecodePreviewParams {
+            input: ImagePath {
+                path: input,
+                media_type: None,
+            },
+            output_path: output.clone(),
+            max_width: MAX_PREVIEW_SIDE + 1,
+            max_height: 100,
+        })
+        .unwrap_err();
+        assert!(matches!(err, DecodeError::InvalidBounds));
+        assert!(!output.exists());
 
         std::fs::remove_dir_all(dir).unwrap();
     }
