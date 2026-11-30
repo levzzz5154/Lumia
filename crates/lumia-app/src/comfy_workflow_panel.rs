@@ -21,7 +21,7 @@ impl LumiaApp {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.comfy.panel_open {
+        if !self.comfy.panel_open || self.comparison_active() {
             return None;
         }
 

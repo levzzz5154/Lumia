@@ -244,6 +244,9 @@ impl LumiaApp {
     }
 
     pub(crate) fn toggle_comfy_bboxes(&mut self, cx: &mut Context<Self>) {
+        if self.comparison_active() {
+            return;
+        }
         if self.comfy_bbox_count() > 0 || self.comfy.show_bboxes {
             self.comfy.show_bboxes = !self.comfy.show_bboxes;
             cx.notify();

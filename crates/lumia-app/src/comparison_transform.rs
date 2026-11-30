@@ -73,6 +73,9 @@ impl LumiaApp {
         {
             return;
         }
+        self.comfy.resize_drag = None;
+        self.comfy.is_panning = false;
+        self.comfy.last_mouse_pos = None;
         self.comparison = Some(ComparisonState::new(path.clone()));
         self.load_comparison_image(path, cx);
     }

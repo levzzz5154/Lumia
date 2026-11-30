@@ -161,10 +161,10 @@ impl LumiaApp {
                             cx,
                         ))
                     })
-                    .when(self.has_comfy_workflow(), |controls| {
+                    .when(!comparing && self.has_comfy_workflow(), |controls| {
                         controls.child(self.render_status_comfy_button(palette, cx))
                     })
-                    .when(self.comfy_bbox_count() > 0, |controls| {
+                    .when(!comparing && self.comfy_bbox_count() > 0, |controls| {
                         controls.child(self.render_status_comfy_bboxes_button(palette, cx))
                     }),
             )

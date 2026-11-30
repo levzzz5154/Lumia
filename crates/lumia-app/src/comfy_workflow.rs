@@ -151,6 +151,9 @@ impl LumiaApp {
     }
 
     pub(crate) fn toggle_comfy_workflow_panel(&mut self, cx: &mut Context<Self>) {
+        if self.comparison_active() {
+            return;
+        }
         if self.comfy.panel_open {
             self.comfy.panel_open = false;
             self.comfy.is_panning = false;
