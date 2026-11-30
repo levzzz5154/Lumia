@@ -7,7 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+flate2.workspace = true
 heic.workspace = true
+hex.workspace = true
 image.workspace = true
 jpeg-decoder.workspace = true
 gif.workspace = true
@@ -16,6 +18,14 @@ memmap2.workspace = true
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 ttf-parser.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

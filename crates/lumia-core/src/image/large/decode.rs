@@ -163,6 +163,24 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_beyond_eighth_dct_scale_downscales_in_ram_without_disk_cache() {
+        let dir = temp_dir("jpeg-over-8x");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let path = dir.join("over8x.jpg");
+        write_fixture(&path, ImageFormat::Jpeg, 128, 64);
+
+        // 1/8 DCT output is 16x8, which still exceeds the 8x8 bounds.
+        let preview =
+            decode_large_image_preview(&path, 8, 8, &cache, &DecodeCancellation::default())
+                .unwrap();
+        assert_eq!((preview.width, preview.height), (8, 4));
+        assert_eq!(preview.pixels_bgra8.len(), 8 * 4 * 4);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cancellation_and_corrupt_input_return_stable_errors() {
         let dir = temp_dir("errors");
         let cache = dir.join("cache");

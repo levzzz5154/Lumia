@@ -156,6 +156,141 @@ pub fn is_raw_image_extension(extension: &str) -> bool {
         .any(|candidate| candidate.eq_ignore_ascii_case(extension))
 }
 
+pub fn is_built_in_editable_extension(extension: &str) -> bool {
+    let ext = extension.trim().trim_start_matches('.');
+    is_supported_image_extension(ext)
+        && !ext.eq_ignore_ascii_case("gif")
+        && !ext.eq_ignore_ascii_case("apng")
+        && !ext.eq_ignore_ascii_case("svg")
+        && !requires_plugin_preview_extension(ext)
+}
+
+pub fn extension_from_url(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next()?;
+    let (_, extension) = name.rsplit_once('.')?;
+    if extension.is_empty() || !is_supported_image_extension(extension) {
+        return None;
+    }
+    Some(extension.to_ascii_lowercase())
+}
+
+pub fn extension_for_magic_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\x89PNG") {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some("jpg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("bmp");
+    }
+    if bytes.starts_with(b"II\x2a\x00") || bytes.starts_with(b"MM\x00\x2a") {
+        return Some("tiff");
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return Some("ico");
+    }
+    if bytes.starts_with(b"8BPS") {
+        return Some(if bytes.get(4..6) == Some(&[0x00, 0x02]) {
+            "psb"
+        } else {
+            "psd"
+        });
+    }
+    if bytes.starts_with(b"qoif") {
+        return Some("qoi");
+    }
+    if bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]) {
+        return Some("exr");
+    }
+    if bytes.starts_with(&[0xff, 0x0a])
+        || bytes.starts_with(&[
+            0x00, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+        ])
+    {
+        return Some("jxl");
+    }
+    if bytes.starts_with(&[
+        0x00, 0x00, 0x00, 0x0c, b'j', b'P', b' ', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+    ]) {
+        return Some("jp2");
+    }
+    if bytes.starts_with(&[0xff, 0x4f, 0xff, 0x51]) {
+        return Some("j2k");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return match &bytes[8..12] {
+            b"avif" | b"avis" => Some("avif"),
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => Some("heic"),
+            _ => None,
+        };
+    }
+    if bytes.starts_with(b"DDS ") {
+        return Some("dds");
+    }
+    if bytes.starts_with(b"farbfeld") {
+        return Some("ff");
+    }
+    if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
+        return Some("hdr");
+    }
+    if looks_like_svg(bytes) {
+        return Some("svg");
+    }
+    None
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(512)];
+    let Ok(text) = std::str::from_utf8(prefix) else {
+        return false;
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
+}
+
+pub fn media_type_for_extension(extension: &str) -> &'static str {
+    let normalized = extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "avif" => "image/avif",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "apng" => "image/apng",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "tif" | "tiff" => "image/tiff",
+        "tga" => "image/x-tga",
+        "dds" => "image/vnd.ms-dds",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "hdr" => "image/vnd.radiance",
+        "exr" => "image/x-exr",
+        "pbm" => "image/x-portable-bitmap",
+        "pgm" => "image/x-portable-graymap",
+        "ppm" => "image/x-portable-pixmap",
+        "pam" => "image/x-portable-arbitrarymap",
+        "ff" | "farbfeld" => "image/x-farbfeld",
+        "qoi" => "image/qoi",
+        "svg" => "image/svg+xml",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "jxl" => "image/jxl",
+        "jp2" | "j2k" | "j2c" | "jpc" => "image/jp2",
+        "psd" | "psb" => "image/vnd.adobe.photoshop",
+        _ => "application/octet-stream",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -216,5 +351,58 @@ mod tests {
         assert!(is_supported_image_extension("DNG"));
         assert!(is_raw_image_extension("Cr3"));
         assert!(requires_plugin_preview_extension("NEF"));
+    }
+
+    #[test]
+    fn centralized_format_helpers_identify_urls_magic_bytes_media_types_and_editability() {
+        assert_eq!(
+            extension_from_url("https://example.com/assets/Photo.WEBP?w=1200#top").as_deref(),
+            Some("webp")
+        );
+        assert_eq!(extension_from_url("https://example.com/file.txt"), None);
+        assert_eq!(extension_from_url("https://example.com/noext"), None);
+
+        assert_eq!(extension_for_magic_bytes(b"\x89PNG\r\n\x1a\n"), Some("png"));
+        assert_eq!(
+            extension_for_magic_bytes(&[0xff, 0xd8, 0xff, 0xe0]),
+            Some("jpg")
+        );
+        assert_eq!(extension_for_magic_bytes(b"GIF89a..."), Some("gif"));
+        assert_eq!(extension_for_magic_bytes(b"RIFF\0\0\0\0WEBP"), Some("webp"));
+        assert_eq!(extension_for_magic_bytes(b"8BPS\x00\x01"), Some("psd"));
+        assert_eq!(extension_for_magic_bytes(b"8BPS\x00\x02"), Some("psb"));
+        assert_eq!(extension_for_magic_bytes(&[0xff, 0x0a, 0x00]), Some("jxl"));
+        assert_eq!(
+            extension_for_magic_bytes(b"\0\0\0\x18ftypavif"),
+            Some("avif")
+        );
+        assert_eq!(
+            extension_for_magic_bytes(b"\0\0\0\x18ftypheic"),
+            Some("heic")
+        );
+        assert_eq!(extension_for_magic_bytes(b"<svg xmlns='x'/>"), Some("svg"));
+        assert_eq!(extension_for_magic_bytes(b"plain text"), None);
+
+        assert_eq!(media_type_for_extension("JXL"), "image/jxl");
+        assert_eq!(media_type_for_extension("jp2"), "image/jp2");
+        assert_eq!(media_type_for_extension("j2k"), "image/jp2");
+        assert_eq!(media_type_for_extension("j2c"), "image/jp2");
+        assert_eq!(media_type_for_extension("jpc"), "image/jp2");
+        assert_eq!(media_type_for_extension("psd"), "image/vnd.adobe.photoshop");
+        assert_eq!(media_type_for_extension("PSB"), "image/vnd.adobe.photoshop");
+        assert_eq!(media_type_for_extension("cr3"), "application/octet-stream");
+        assert_eq!(media_type_for_extension("dng"), "application/octet-stream");
+        assert_eq!(media_type_for_extension(".png"), "image/png");
+
+        assert!(is_built_in_editable_extension("png"));
+        assert!(is_built_in_editable_extension("JPG"));
+        assert!(is_built_in_editable_extension("webp"));
+        assert!(!is_built_in_editable_extension("gif"));
+        assert!(!is_built_in_editable_extension("apng"));
+        assert!(!is_built_in_editable_extension("svg"));
+        assert!(!is_built_in_editable_extension("psd"));
+        assert!(!is_built_in_editable_extension("jxl"));
+        assert!(!is_built_in_editable_extension("dng"));
+        assert!(!is_built_in_editable_extension("txt"));
     }
 }

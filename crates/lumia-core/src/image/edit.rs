@@ -1,14 +1,15 @@
-use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
-use image::{ExtendedColorType, ImageEncoder, RgbaImage};
+use image::{ExtendedColorType, ImageBuffer, ImageEncoder, Rgba};
+use tempfile::NamedTempFile;
 use thiserror::Error;
 
-use super::DecodedImage;
+use super::edit_metadata::normalize_exif_orientation_to_one;
+use super::{DecodedImage, ExportMetadata};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CropRect {
@@ -115,41 +116,79 @@ pub fn export_decoded_image(
     path: impl AsRef<Path>,
     format: ImageExportFormat,
 ) -> Result<(), ImageEditError> {
+    export_decoded_image_with_metadata(image, path, format, &ExportMetadata::default())
+}
+
+pub fn export_decoded_image_with_metadata(
+    image: &DecodedImage,
+    path: impl AsRef<Path>,
+    format: ImageExportFormat,
+    metadata: &ExportMetadata,
+) -> Result<(), ImageEditError> {
     validate_source(image)?;
     let path = path.as_ref();
-    let file = File::create(path).map_err(|source| ImageEditError::Create {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp_file = NamedTempFile::new_in(parent).map_err(|source| ImageEditError::Create {
         path: path.to_path_buf(),
         source,
     })?;
-    let writer = BufWriter::new(file);
-    let rgba = bgra_to_rgba(&image.pixels_bgra8);
+    let mut writer = BufWriter::new(temp_file.as_file());
     let result = match format {
-        ImageExportFormat::Png => PngEncoder::new(writer).write_image(
-            &rgba,
-            image.width,
-            image.height,
-            ExtendedColorType::Rgba8,
-        ),
-        ImageExportFormat::Jpeg => {
-            let rgb = flatten_rgba_on_white(&rgba);
-            JpegEncoder::new_with_quality(writer, 90).write_image(
-                &rgb,
-                image.width,
-                image.height,
-                ExtendedColorType::Rgb8,
-            )
+        ImageExportFormat::Png => {
+            let rgba = bgra_to_rgba(&image.pixels_bgra8);
+            let mut encoder = PngEncoder::new(&mut writer);
+            apply_encoder_metadata(&mut encoder, metadata);
+            encoder.write_image(&rgba, image.width, image.height, ExtendedColorType::Rgba8)
         }
-        ImageExportFormat::WebP => WebPEncoder::new_lossless(writer).write_image(
-            &rgba,
-            image.width,
-            image.height,
-            ExtendedColorType::Rgba8,
-        ),
+        ImageExportFormat::Jpeg => {
+            let rgb = flatten_bgra_on_white(&image.pixels_bgra8);
+            let mut encoder = JpegEncoder::new_with_quality(&mut writer, 90);
+            apply_encoder_metadata(&mut encoder, metadata);
+            encoder.write_image(&rgb, image.width, image.height, ExtendedColorType::Rgb8)
+        }
+        ImageExportFormat::WebP => {
+            let rgba = bgra_to_rgba(&image.pixels_bgra8);
+            let mut encoder = WebPEncoder::new_lossless(&mut writer);
+            apply_encoder_metadata(&mut encoder, metadata);
+            encoder.write_image(&rgba, image.width, image.height, ExtendedColorType::Rgba8)
+        }
     };
     result.map_err(|source| ImageEditError::Encode {
         path: path.to_path_buf(),
         source,
-    })
+    })?;
+    writer.flush().map_err(|source| ImageEditError::Create {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    drop(writer);
+    temp_file
+        .as_file()
+        .sync_all()
+        .map_err(|source| ImageEditError::Create {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    temp_file
+        .persist(path)
+        .map_err(|error| ImageEditError::Create {
+            path: path.to_path_buf(),
+            source: error.error,
+        })?;
+    Ok(())
+}
+
+fn apply_encoder_metadata<E: ImageEncoder>(encoder: &mut E, metadata: &ExportMetadata) {
+    if let Some(icc) = &metadata.icc_profile {
+        let _ = encoder.set_icc_profile(icc.clone());
+    }
+    if let Some(exif) = &metadata.exif {
+        let normalized = normalize_exif_orientation_to_one(exif.clone());
+        let _ = encoder.set_exif_metadata(normalized);
+    }
 }
 
 fn crop_image(
@@ -193,8 +232,9 @@ fn resize_image(
         return Err(ImageEditError::InvalidResize);
     }
     checked_output_len(width, height, policy)?;
-    let buffer = RgbaImage::from_raw(source.width, source.height, source.pixels_bgra8.clone())
-        .ok_or(ImageEditError::InvalidPixelBuffer)?;
+    let buffer =
+        ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(source.width, source.height, &source.pixels_bgra8)
+            .ok_or(ImageEditError::InvalidPixelBuffer)?;
     let resized = image::imageops::resize(
         &buffer,
         width,
@@ -249,12 +289,12 @@ fn bgra_to_rgba(pixels: &[u8]) -> Vec<u8> {
     rgba
 }
 
-fn flatten_rgba_on_white(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-    for pixel in rgba.chunks_exact(4) {
+fn flatten_bgra_on_white(bgra: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(bgra.len() / 4 * 3);
+    for pixel in bgra.chunks_exact(4) {
         let alpha = u16::from(pixel[3]);
-        for channel in &pixel[..3] {
-            let blended = (u16::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255;
+        for channel in [pixel[2], pixel[1], pixel[0]] {
+            let blended = (u16::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255;
             rgb.push(blended as u8);
         }
     }
@@ -329,7 +369,7 @@ mod tests {
     fn pixel_layout_conversion_and_alpha_flattening_are_explicit() {
         assert_eq!(bgra_to_rgba(&[30, 20, 10, 128]), [10, 20, 30, 128]);
         assert_eq!(
-            flatten_rgba_on_white(&[0, 0, 0, 0, 10, 20, 30, 255]),
+            flatten_bgra_on_white(&[0, 0, 0, 0, 30, 20, 10, 255]),
             [255, 255, 255, 10, 20, 30]
         );
     }
@@ -351,5 +391,26 @@ mod tests {
             assert_eq!((exported.width(), exported.height()), (2, 2));
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn failed_export_preserves_existing_destination_file_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("existing.webp");
+        let sentinel = b"existing-file-must-survive";
+        std::fs::write(&destination, sentinel).unwrap();
+
+        // WebP rejects widths > 16383 during encoding (only 64 KiB buffer in RAM).
+        let too_wide = DecodedImage {
+            pixels_bgra8: vec![0_u8; 16_385 * 4],
+            width: 16_385,
+            height: 1,
+        };
+        let result = export_decoded_image(&too_wide, &destination, ImageExportFormat::WebP);
+        assert!(matches!(result, Err(ImageEditError::Encode { .. })));
+        assert_eq!(std::fs::read(&destination).unwrap(), sentinel);
+        // Temporary file must have been cleaned up on failure.
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1);
     }
 }

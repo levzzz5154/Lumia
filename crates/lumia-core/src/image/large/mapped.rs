@@ -1,16 +1,26 @@
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
 };
 
-use image::{ColorType, ImageDecoder};
+use image::{ColorType, ImageDecoder, Limits};
 use memmap2::MmapMut;
+use uuid::Uuid;
 
-use super::cache::{RasterCacheWriter, RasterLayout};
-use super::{cache::RasterCacheKey, decode::bounded_dimensions, LargeImageError};
+use super::cache::{ensure_disk_space_for_dir, RasterCacheKey, RasterCacheWriter, RasterLayout};
+use super::{decode::bounded_dimensions, LargeImageError};
 use crate::{DecodeCancellation, DecodedImage};
 
-const MAX_MAPPED_DECODE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+const MAX_MAPPED_IMAGE_EDGE: u32 = 65_536;
+const MAX_MAPPED_DECODE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn mapped_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_MAPPED_IMAGE_EDGE);
+    limits.max_image_height = Some(MAX_MAPPED_IMAGE_EDGE);
+    limits.max_alloc = Some(MAX_MAPPED_DECODE_BYTES);
+    limits
+}
 
 pub(super) fn decode_mapped_preview(
     path: &Path,
@@ -21,7 +31,7 @@ pub(super) fn decode_mapped_preview(
 ) -> Result<DecodedImage, LargeImageError> {
     fs::create_dir_all(cache_dir)?;
     let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
-    reader.no_limits();
+    reader.limits(mapped_decode_limits());
     let decoder = reader.into_decoder()?;
     let (width, height) = decoder.dimensions();
     let color_type = decoder.color_type();
@@ -33,23 +43,13 @@ pub(super) fn decode_mapped_preview(
         });
     }
     let mapped_len = usize::try_from(total_bytes).map_err(|_| LargeImageError::SizeOverflow)?;
-    let key = RasterCacheKey::from_source(path)?;
-    let mapped_path = cache_dir.join(format!("{}.native.part", key.as_str()));
-    let _cleanup = RemoveOnDrop(mapped_path.clone());
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&mapped_path)?;
-    file.set_len(total_bytes)?;
-    // SAFETY: the file remains open and fixed at `total_bytes` for the mapping
-    // lifetime. The decoder receives exactly the length it declared.
-    let mut map = unsafe { MmapMut::map_mut(&file)? };
-    decoder.read_image(&mut map)?;
+    let key = RasterCacheKey::from_source_with_dimensions(path, width, height)?;
+    let mut mapped = MappedTempFile::create(cache_dir, key.as_str(), total_bytes)?;
+    decoder.read_image(mapped.as_mut_slice())?;
     if cancellation.is_cancelled() {
         return Err(LargeImageError::Cancelled);
     }
+    let map = mapped.as_slice();
     if map.len() != mapped_len {
         return Err(LargeImageError::InvalidPixelData);
     }
@@ -74,7 +74,7 @@ pub(super) fn decode_mapped_preview(
             let source_x = sampled_coordinate(output_x, width, preview_width);
             let source_offset = pixel_offset(source_x, source_y, width, bytes_per_pixel)?;
             let output_offset = pixel_offset(output_x, output_y, preview_width, 4)?;
-            let pixel = mapped_pixel(&map, source_offset, color_type)?;
+            let pixel = mapped_pixel(map, source_offset, color_type)?;
             pixels[output_offset..output_offset + 4].copy_from_slice(&pixel);
         }
     }
@@ -159,7 +159,7 @@ pub(super) fn write_mapped_bgra_raster(
     cancellation: &DecodeCancellation,
 ) -> Result<PathBuf, LargeImageError> {
     let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
-    reader.no_limits();
+    reader.limits(mapped_decode_limits());
     let decoder = reader.into_decoder()?;
     let (width, height) = decoder.dimensions();
     if (width, height) != (layout.width(), layout.height()) {
@@ -173,22 +173,15 @@ pub(super) fn write_mapped_bgra_raster(
             limit: MAX_MAPPED_DECODE_BYTES,
         });
     }
-    let native_path = cache_dir.join(format!("{key}.native.part"));
-    let _cleanup = RemoveOnDrop(native_path.clone());
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(native_path)?;
-    file.set_len(total_bytes)?;
-    // SAFETY: the fixed-size file outlives the mapping and the decoder writes
-    // exactly its declared byte count.
-    let mut map = unsafe { MmapMut::map_mut(&file)? };
-    decoder.read_image(&mut map)?;
+    let bgra_bytes = u64::try_from(layout.len()).map_err(|_| LargeImageError::SizeOverflow)?;
+    fs::create_dir_all(cache_dir)?;
+    ensure_disk_space_for_dir(cache_dir, total_bytes.saturating_add(bgra_bytes))?;
+    let mut mapped = MappedTempFile::create(cache_dir, key, total_bytes)?;
+    decoder.read_image(mapped.as_mut_slice())?;
     if cancellation.is_cancelled() {
         return Err(LargeImageError::Cancelled);
     }
+    let map = mapped.as_slice();
 
     let source_stride = usize::try_from(
         u64::from(width)
@@ -220,7 +213,7 @@ pub(super) fn write_mapped_bgra_raster(
                 .ok()
                 .and_then(|value| value.checked_mul(4))
                 .ok_or(LargeImageError::SizeOverflow)?;
-            let pixel = mapped_pixel(&map, source, color_type)?;
+            let pixel = mapped_pixel(map, source, color_type)?;
             output[destination..destination + 4].copy_from_slice(&pixel);
         }
     }
@@ -245,10 +238,57 @@ fn sampled_coordinate(output: u32, source_size: u32, output_size: u32) -> u32 {
     ((u64::from(output) * u64::from(source_size)) / u64::from(output_size)) as u32
 }
 
-struct RemoveOnDrop(PathBuf);
+struct MappedTempFile {
+    map: Option<MmapMut>,
+    file: Option<File>,
+    path: PathBuf,
+}
 
-impl Drop for RemoveOnDrop {
+impl MappedTempFile {
+    fn create(cache_dir: &Path, key: &str, len: u64) -> Result<Self, LargeImageError> {
+        fs::create_dir_all(cache_dir)?;
+        ensure_disk_space_for_dir(cache_dir, len)?;
+        let path = cache_dir.join(format!("{key}.{}.native.part", Uuid::now_v7()));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        if let Err(error) = file.set_len(len) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(error.into());
+        }
+        // SAFETY: the file is exclusively created via `create_new(true)`, held
+        // open for the mapping lifetime, and fixed to `len` bytes before mapping.
+        let map = match unsafe { MmapMut::map_mut(&file) } {
+            Ok(map) => map,
+            Err(error) => {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err(error.into());
+            }
+        };
+        Ok(Self {
+            map: Some(map),
+            file: Some(file),
+            path,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.map.as_deref().unwrap_or(&[])
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.map.as_deref_mut().unwrap_or(&mut [])
+    }
+}
+
+impl Drop for MappedTempFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        drop(self.map.take());
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
     }
 }

@@ -84,17 +84,15 @@ pub fn anchor_pan_delta(
     cursor: (f32, f32),
     center: (f32, f32),
     pan: (f32, f32),
-    display_size: (f32, f32),
+    _display_size: (f32, f32),
 ) -> (f32, f32) {
-    if old_scale <= 0.0 || new_scale <= 0.0 {
+    if old_scale <= 0.0 || new_scale <= 0.0 || !old_scale.is_finite() || !new_scale.is_finite() {
         return (0.0, 0.0);
     }
-    let image_x = (cursor.0 - center.0 + display_size.0 / 2.0 - pan.0) / old_scale;
-    let image_y = (cursor.1 - center.1 + display_size.1 / 2.0 - pan.1) / old_scale;
-    let scale_delta = new_scale - old_scale;
+    let factor = 1.0 - new_scale / old_scale;
     (
-        scale_delta * (display_size.0 / 2.0 - image_x),
-        scale_delta * (display_size.1 / 2.0 - image_y),
+        (cursor.0 - center.0 - pan.0) * factor,
+        (cursor.1 - center.1 - pan.1) * factor,
     )
 }
 
@@ -172,10 +170,54 @@ mod tests {
     }
 
     #[test]
+    fn anchor_pan_delta_keeps_cursor_stationary_across_arbitrary_non_unit_scales() {
+        let base_size = (100.0_f32, 80.0_f32);
+        let center = (400.0_f32, 300.0_f32);
+        let pan = (12.0_f32, -6.0_f32);
+        let cursor = (420.0_f32, 280.0_f32);
+
+        for (old_scale, new_scale) in [(2.0_f32, 4.0_f32), (4.0, 2.0), (0.5, 3.0), (2.5, 1.25)] {
+            let old_display = (base_size.0 * old_scale, base_size.1 * old_scale);
+            let new_display = (base_size.0 * new_scale, base_size.1 * new_scale);
+            let (dx, dy) = anchor_pan_delta(old_scale, new_scale, cursor, center, pan, old_display);
+
+            let image_x = (cursor.0 - center.0 + old_display.0 / 2.0 - pan.0) / old_scale;
+            let image_y = (cursor.1 - center.1 + old_display.1 / 2.0 - pan.1) / old_scale;
+            let position_x = center.0 - new_display.0 / 2.0 + (pan.0 + dx) + image_x * new_scale;
+            let position_y = center.1 - new_display.1 / 2.0 + (pan.1 + dy) + image_y * new_scale;
+            assert!(
+                (position_x - cursor.0).abs() < 1e-4,
+                "x mismatch for {old_scale}->{new_scale}: {position_x} vs {}",
+                cursor.0
+            );
+            assert!(
+                (position_y - cursor.1).abs() < 1e-4,
+                "y mismatch for {old_scale}->{new_scale}: {position_y} vs {}",
+                cursor.1
+            );
+        }
+
+        // Cursor exactly on center with zero pan must produce zero delta at 2.0 -> 4.0.
+        assert_eq!(
+            anchor_pan_delta(2.0, 4.0, center, center, (0.0, 0.0), (200.0, 160.0)),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
     fn anchor_pan_delta_ignores_degenerate_scales() {
         let delta = anchor_pan_delta(0.0, 2.0, (10.0, 10.0), (0.0, 0.0), (0.0, 0.0), (8.0, 8.0));
         assert_eq!(delta, (0.0, 0.0));
         let delta = anchor_pan_delta(1.0, -1.0, (10.0, 10.0), (0.0, 0.0), (0.0, 0.0), (8.0, 8.0));
+        assert_eq!(delta, (0.0, 0.0));
+        let delta = anchor_pan_delta(
+            f32::NAN,
+            2.0,
+            (10.0, 10.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (8.0, 8.0),
+        );
         assert_eq!(delta, (0.0, 0.0));
     }
 }

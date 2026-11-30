@@ -1,7 +1,20 @@
-use std::path::Path;
+use std::{
+    fs::File,
+    io::{BufReader, Seek, SeekFrom},
+    path::Path,
+};
 
-use super::{decode_heic, DecodeCancellation, DecodePolicy, DecodedImage, ImageLoadError};
+use image::ImageDecoder as _;
+
+use super::{
+    heif::{decode_heic_with_limits, read_bounded_file, MAX_HEIC_FILE_BYTES},
+    metadata::read_exif_orientation_from_reader,
+    orientation::apply_exif_orientation,
+    DecodeCancellation, DecodePolicy, DecodedImage, ImageLoadError,
+};
 use crate::settings::ResampleFilter;
+
+const ROTATE_BLOCK: usize = 32;
 
 pub fn decoded_image_from_rgba(
     mut rgba: Vec<u8>,
@@ -50,46 +63,34 @@ pub fn load_decoded_image_from_path_with_policy(
         .ok_or_else(|| ImageLoadError::MissingExtension(path.to_path_buf()))?;
 
     if extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif") {
-        let file_bytes = std::fs::read(path).map_err(|source| ImageLoadError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let file_bytes = read_bounded_file(path, MAX_HEIC_FILE_BYTES)?;
         if cancellation.is_cancelled() {
             return Err(ImageLoadError::Cancelled);
         }
-        let decoded = decode_heic(&file_bytes)?;
-        validate_output_size(decoded.width, decoded.height, policy.max_output_bytes)?;
-        return Ok(decoded);
+        return decode_heic_with_limits(&file_bytes, policy.max_output_bytes, cancellation);
     }
 
-    let dimension_reader = image::ImageReader::open(path).map_err(|source| ImageLoadError::Io {
+    let file = File::open(path).map_err(|source| ImageLoadError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let dimension_reader =
-        dimension_reader
-            .with_guessed_format()
-            .map_err(|source| ImageLoadError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-    let (width, height) =
-        dimension_reader
-            .into_dimensions()
-            .map_err(|source| ImageLoadError::Metadata {
-                path: path.to_path_buf(),
-                source,
-            })?;
-    validate_output_size(width, height, policy.max_output_bytes)?;
+    let mut buf_reader = BufReader::new(file);
+    let orientation = read_exif_orientation_from_reader(&mut buf_reader);
+    buf_reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|source| ImageLoadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     if cancellation.is_cancelled() {
         return Err(ImageLoadError::Cancelled);
     }
 
-    let mut reader = image::ImageReader::open(path)
-        .map_err(|source| ImageLoadError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
+    let reader = match image::ImageFormat::from_path(path) {
+        Ok(format) => image::ImageReader::with_format(buf_reader, format),
+        Err(_) => image::ImageReader::new(buf_reader),
+    };
+    let mut reader = reader
         .with_guessed_format()
         .map_err(|source| ImageLoadError::Io {
             path: path.to_path_buf(),
@@ -98,17 +99,31 @@ pub fn load_decoded_image_from_path_with_policy(
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(policy.max_alloc_bytes);
     reader.limits(limits);
-    let image = reader.decode().map_err(|source| ImageLoadError::Metadata {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let decoder = reader
+        .into_decoder()
+        .map_err(|source| ImageLoadError::Metadata {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let (width, height) = decoder.dimensions();
+    validate_output_size(width, height, policy.max_output_bytes)?;
     if cancellation.is_cancelled() {
         return Err(ImageLoadError::Cancelled);
     }
-    let rgba = image.to_rgba8();
+
+    let image =
+        image::DynamicImage::from_decoder(decoder).map_err(|source| ImageLoadError::Metadata {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if cancellation.is_cancelled() {
+        return Err(ImageLoadError::Cancelled);
+    }
+    let rgba = image.into_rgba8();
     let width = rgba.width();
     let height = rgba.height();
-    decoded_image_from_rgba(rgba.into_raw(), width, height)
+    let decoded = decoded_image_from_rgba(rgba.into_raw(), width, height)?;
+    apply_exif_orientation(decoded, orientation)
 }
 
 fn validate_output_size(width: u32, height: u32, limit: u64) -> Result<(), ImageLoadError> {
@@ -154,7 +169,7 @@ pub fn resize_decoded_image(
     )
 }
 
-pub(crate) fn resize_bgra8(
+pub fn resize_bgra8(
     pixels: &[u8],
     width: u32,
     height: u32,
@@ -204,6 +219,11 @@ pub fn rotate_bgra8(
     source_height: u32,
     quarter_turns: u8,
 ) -> Result<DecodedImage, ImageLoadError> {
+    let source_len = pixel_buffer_len(source_width, source_height)?;
+    if source_bgra8.len() != source_len {
+        return Err(invalid_buffer_length("BGRA"));
+    }
+
     match quarter_turns % 4 {
         0 => Ok(DecodedImage {
             pixels_bgra8: source_bgra8.to_vec(),
@@ -211,30 +231,65 @@ pub fn rotate_bgra8(
             height: source_height,
         }),
         turns => {
-            let source_len = pixel_buffer_len(source_width, source_height)?;
-            if source_bgra8.len() != source_len {
-                return Err(invalid_buffer_length("BGRA"));
-            }
-
+            let src_w = source_width as usize;
+            let src_h = source_height as usize;
             let (width, height) = if turns % 2 == 1 {
                 (source_height, source_width)
             } else {
                 (source_width, source_height)
             };
-            let mut pixels_bgra8 = vec![0; source_len];
-            for source_y in 0..source_height {
-                for source_x in 0..source_width {
-                    let (target_x, target_y) = match turns {
-                        1 => (source_height - 1 - source_y, source_x),
-                        2 => (source_width - 1 - source_x, source_height - 1 - source_y),
-                        3 => (source_y, source_width - 1 - source_x),
-                        _ => unreachable!(),
-                    };
-                    let source_offset = ((source_y * source_width + source_x) * 4) as usize;
-                    let target_offset = ((target_y * width + target_x) * 4) as usize;
-                    pixels_bgra8[target_offset..target_offset + 4]
-                        .copy_from_slice(&source_bgra8[source_offset..source_offset + 4]);
+            let dst_w = width as usize;
+            let mut pixels_bgra8 = vec![0_u8; source_len];
+            match turns {
+                1 => {
+                    for by in (0..src_h).step_by(ROTATE_BLOCK) {
+                        let y_end = (by + ROTATE_BLOCK).min(src_h);
+                        for bx in (0..src_w).step_by(ROTATE_BLOCK) {
+                            let x_end = (bx + ROTATE_BLOCK).min(src_w);
+                            for sy in by..y_end {
+                                let tx = src_h - 1 - sy;
+                                let src_row = sy * src_w;
+                                for sx in bx..x_end {
+                                    let src_off = (src_row + sx) * 4;
+                                    let dst_off = (sx * dst_w + tx) * 4;
+                                    pixels_bgra8[dst_off..dst_off + 4]
+                                        .copy_from_slice(&source_bgra8[src_off..src_off + 4]);
+                                }
+                            }
+                        }
+                    }
                 }
+                2 => {
+                    for sy in 0..src_h {
+                        let src_row = sy * src_w;
+                        let dst_row = (src_h - 1 - sy) * dst_w;
+                        for sx in 0..src_w {
+                            let src_off = (src_row + sx) * 4;
+                            let dst_off = (dst_row + (src_w - 1 - sx)) * 4;
+                            pixels_bgra8[dst_off..dst_off + 4]
+                                .copy_from_slice(&source_bgra8[src_off..src_off + 4]);
+                        }
+                    }
+                }
+                3 => {
+                    for by in (0..src_h).step_by(ROTATE_BLOCK) {
+                        let y_end = (by + ROTATE_BLOCK).min(src_h);
+                        for bx in (0..src_w).step_by(ROTATE_BLOCK) {
+                            let x_end = (bx + ROTATE_BLOCK).min(src_w);
+                            for sy in by..y_end {
+                                let src_row = sy * src_w;
+                                for sx in bx..x_end {
+                                    let ty = src_w - 1 - sx;
+                                    let src_off = (src_row + sx) * 4;
+                                    let dst_off = (ty * dst_w + sy) * 4;
+                                    pixels_bgra8[dst_off..dst_off + 4]
+                                        .copy_from_slice(&source_bgra8[src_off..src_off + 4]);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!(),
             }
             Ok(DecodedImage {
                 pixels_bgra8,
@@ -285,6 +340,82 @@ mod tests {
 
         let reversed = rotate_decoded_image(&decoded, 2).unwrap();
         assert_eq!(reversed.pixels_bgra8, [2, 0, 0, 255, 1, 0, 0, 255]);
+    }
+
+    #[test]
+    fn rotate_bgra8_validates_arm_zero_and_multi_block_rotations() {
+        assert!(rotate_bgra8(&[0; 4], 2, 1, 0).is_err());
+        assert!(rotate_bgra8(&[0; 4], 2, 1, 4).is_err());
+
+        let width = 37_u32;
+        let height = 35_u32;
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, 42, 255]);
+            }
+        }
+        let rot90 = rotate_bgra8(&pixels, width, height, 1).unwrap();
+        assert_eq!((rot90.width, rot90.height), (height, width));
+        let rot180 = rotate_bgra8(&rot90.pixels_bgra8, rot90.width, rot90.height, 1).unwrap();
+        let direct180 = rotate_bgra8(&pixels, width, height, 2).unwrap();
+        assert_eq!(rot180, direct180);
+        let rot270 = rotate_bgra8(&rot180.pixels_bgra8, rot180.width, rot180.height, 1).unwrap();
+        let direct270 = rotate_bgra8(&pixels, width, height, 3).unwrap();
+        assert_eq!(rot270, direct270);
+        let full_circle =
+            rotate_bgra8(&rot270.pixels_bgra8, rot270.width, rot270.height, 1).unwrap();
+        assert_eq!((full_circle.width, full_circle.height), (width, height));
+        assert_eq!(full_circle.pixels_bgra8, pixels);
+    }
+
+    #[test]
+    fn load_applies_exif_orientation_to_jpeg_dimensions_and_pixels() {
+        use image::{codecs::jpeg::JpegEncoder, ExtendedColorType, ImageEncoder};
+        // 4x2 image with red on left half, blue on right half, and EXIF Orientation=6 (90° CW)
+        let mut rgb = Vec::with_capacity(4 * 2 * 3);
+        for _y in 0..2 {
+            for x in 0..4 {
+                if x < 2 {
+                    rgb.extend_from_slice(&[250, 10, 10]);
+                } else {
+                    rgb.extend_from_slice(&[10, 10, 250]);
+                }
+            }
+        }
+        let mut encoded = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut encoded, 100);
+        let tiff_exif: [u8; 26] = [
+            b'I', b'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        encoder.set_exif_metadata(tiff_exif.to_vec()).unwrap();
+        encoder
+            .write_image(&rgb, 4, 2, ExtendedColorType::Rgb8)
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oriented.jpg");
+        std::fs::write(&path, &encoded).unwrap();
+
+        let probe = crate::ImageDocument::probe_layout_from_path(&path).unwrap();
+        let meta = probe.document.metadata.unwrap();
+        assert_eq!((meta.width, meta.height), (2, 4));
+
+        let decoded = load_decoded_image_from_path(&path).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 4));
+        // After 90° CW rotation, top row (y=0) is red (R high, B low), bottom row (y=3) is blue.
+        let top_pixel = &decoded.pixels_bgra8[0..4];
+        let bottom_start = (3 * 2) * 4;
+        let bottom_pixel = &decoded.pixels_bgra8[bottom_start..bottom_start + 4];
+        assert!(
+            top_pixel[2] > top_pixel[0],
+            "top should be reddish: {top_pixel:?}"
+        );
+        assert!(
+            bottom_pixel[0] > bottom_pixel[2],
+            "bottom should be bluish: {bottom_pixel:?}"
+        );
     }
 
     #[test]

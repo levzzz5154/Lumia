@@ -20,6 +20,7 @@ pub(super) fn decode_jpeg_preview(
     let info = decoder.info().ok_or(LargeImageError::InvalidPixelData)?;
     let source_width = u32::from(info.width);
     let source_height = u32::from(info.height);
+    let bounded = bounded_dimensions(source_width, source_height, max_width, max_height)?;
     let (request_width, request_height) =
         jpeg_scale_request(source_width, source_height, max_width, max_height)?;
     let (scaled_width, scaled_height) = decoder.scale(request_width, request_height)?;
@@ -40,22 +41,37 @@ pub(super) fn decode_jpeg_preview(
         PixelFormat::CMYK32 => cmyk_to_bgra(&decoded)?,
         PixelFormat::L16 => return Ok(None),
     };
-    validate_output_len(
-        &pixels_bgra8,
-        u32::from(scaled_width),
-        u32::from(scaled_height),
-    )?;
+    let decoded_width = u32::from(scaled_width);
+    let decoded_height = u32::from(scaled_height);
+    validate_output_len(&pixels_bgra8, decoded_width, decoded_height)?;
+    if decoded_width > bounded.0 || decoded_height > bounded.1 {
+        if cancellation.is_cancelled() {
+            return Err(LargeImageError::Cancelled);
+        }
+        let resized = crate::image::raster::resize_bgra8(
+            &pixels_bgra8,
+            decoded_width,
+            decoded_height,
+            crate::ResampleFilter::Bilinear,
+            bounded.0,
+            bounded.1,
+        )
+        .map_err(|_| LargeImageError::InvalidPixelData)?;
+        return Ok(Some(resized));
+    }
     Ok(Some(DecodedImage {
         pixels_bgra8,
-        width: u32::from(scaled_width),
-        height: u32::from(scaled_height),
+        width: decoded_width,
+        height: decoded_height,
     }))
 }
 
-/// `jpeg-decoder` exposes only five DCT output sizes (1, 1/2, 1/4, and 1/8 of
+/// `jpeg-decoder` exposes only four DCT output sizes (1, 1/2, 1/4, and 1/8 of
 /// each edge) and interprets the requested size as the minimum output size.
 /// Pass a request just above the next smaller output so the decoder selects
-/// the largest output that fits the caller's preview bounds.
+/// the largest output that fits the caller's preview bounds, or request 1/8
+/// (`(1, 1)`) when even 1/8 exceeds the bounds so the caller can downscale the
+/// 8x-smaller buffer in RAM instead of falling back to a full disk decode.
 fn jpeg_scale_request(
     width: u32,
     height: u32,
@@ -71,7 +87,12 @@ fn jpeg_scale_request(
             break;
         }
     }
-    let divisor = selected.ok_or(LargeImageError::SizeOverflow)?;
+    let Some(divisor) = selected else {
+        return Ok((1, 1));
+    };
+    if divisor == 8 {
+        return Ok((1, 1));
+    }
     let previous = divisor.saturating_mul(2);
     let (previous_width, previous_height) = jpeg_output_dimensions(width, height, previous);
     let request_width = previous_width.saturating_add(1);
@@ -87,7 +108,7 @@ fn jpeg_output_dimensions(width: u32, height: u32, divisor: u32) -> (u32, u32) {
 }
 
 fn div_ceil(value: u32, divisor: u32) -> u32 {
-    value / divisor + u32::from(value % divisor != 0)
+    value / divisor + u32::from(!value.is_multiple_of(divisor))
 }
 
 fn l8_to_bgra(input: &[u8]) -> Result<Vec<u8>, LargeImageError> {
@@ -179,5 +200,18 @@ mod tests {
         );
         assert_eq!(jpeg_scale_request(64, 32, 16, 16).unwrap(), (9, 5));
         assert_eq!(jpeg_output_dimensions(4032, 3024, 2), (2016, 1512));
+    }
+
+    #[test]
+    fn scale_request_falls_back_to_eighth_dct_for_images_beyond_16384px() {
+        assert_eq!(
+            jpeg_scale_request(24_000, 16_000, 2048, 2048).unwrap(),
+            (1, 1)
+        );
+        assert_eq!(
+            jpeg_scale_request(65_535, 32_768, 2048, 2048).unwrap(),
+            (1, 1)
+        );
+        assert_eq!(jpeg_scale_request(128, 64, 8, 8).unwrap(), (1, 1));
     }
 }

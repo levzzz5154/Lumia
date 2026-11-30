@@ -40,6 +40,8 @@ pub struct AppSettings {
     pub pixel_grid: bool,
     #[serde(default = "default_check_updates_on_startup")]
     pub check_updates_on_startup: bool,
+    #[serde(default = "default_load_community_index_on_startup")]
+    pub load_community_index_on_startup: bool,
     #[serde(default)]
     pub skipped_update_version: Option<String>,
 }
@@ -54,6 +56,10 @@ fn default_pixel_grid() -> bool {
 
 fn default_check_updates_on_startup() -> bool {
     true
+}
+
+fn default_load_community_index_on_startup() -> bool {
+    false
 }
 
 fn deserialize_shortcuts<'de, D>(deserializer: D) -> Result<HashMap<ShortcutId, String>, D::Error>
@@ -75,7 +81,8 @@ impl Default for AppSettings {
             pixel_view_zoom: default_pixel_view_zoom(),
             pixel_grid: default_pixel_grid(),
             shortcuts: default_shortcuts(),
-            check_updates_on_startup: true,
+            check_updates_on_startup: default_check_updates_on_startup(),
+            load_community_index_on_startup: default_load_community_index_on_startup(),
             skipped_update_version: None,
         }
     }
@@ -125,34 +132,24 @@ pub enum Language {
     Chinese,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeAccent {
+    #[default]
     Blue,
     Green,
     Orange,
     Rose,
 }
 
-impl Default for ThemeAccent {
-    fn default() -> Self {
-        Self::Blue
-    }
-}
-
 /// Resampling filter used when preparing display-sized image bitmaps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResampleFilter {
     NearestNeighbor,
     Bilinear,
     Lanczos,
+    #[default]
     MagicKernelSharp,
-}
-
-impl Default for ResampleFilter {
-    fn default() -> Self {
-        Self::MagicKernelSharp
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +174,7 @@ mod tests {
         assert_eq!(settings.resample_filter, ResampleFilter::MagicKernelSharp);
         assert!(!settings.shortcuts.is_empty());
         assert!(settings.check_updates_on_startup);
+        assert!(!settings.load_community_index_on_startup);
     }
 
     #[test]
@@ -185,6 +183,7 @@ mod tests {
             serde_json::from_str(r#"{"language":"English"}"#).expect("deserialize old settings");
         assert_eq!(missing.pixel_view_zoom, Some(400));
         assert!(missing.pixel_grid);
+        assert!(!missing.load_community_index_on_startup);
 
         let off: AppSettings = serde_json::from_str(
             r#"{"language":"English","pixel_view_zoom":null,"pixel_grid":false}"#,
@@ -204,6 +203,7 @@ mod tests {
             pixel_grid: false,
             shortcuts: default_shortcuts(),
             check_updates_on_startup: false,
+            load_community_index_on_startup: true,
             skipped_update_version: Some("0.1.1".into()),
         };
 

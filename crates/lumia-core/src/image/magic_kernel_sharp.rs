@@ -1,6 +1,6 @@
 //! Separable Magic Kernel Sharp 2021 display resampling.
 
-use super::{DecodedImage, ImageLoadError};
+use super::{DecodeCancellation, DecodedImage, ImageLoadError};
 
 // Full direct MKS2021 kernel (support radius 4.5), including all Sharp lobes.
 // https://johncostella.com/magic/
@@ -23,67 +23,129 @@ fn kernel(x: f64) -> f64 {
     }
 }
 
-/// Normalized kernel weights for one output sample, over the contiguous
-/// source run starting at `first`.
-struct Taps {
+/// Contiguous tap range into a flat [`TapTable`] weight buffer.
+#[derive(Clone, Copy)]
+struct TapRange {
     first: usize,
+    offset: usize,
+    len: usize,
+}
+
+/// Flat table of normalized kernel weights for all output samples along one axis.
+struct TapTable {
+    ranges: Vec<TapRange>,
     weights: Vec<f32>,
 }
 
-fn weights(source_len: u32, target_len: u32, target: u32) -> Taps {
-    // An unchanged axis must not acquire the small residual blur/sharpening
-    // of this finite approximation to the exact interpolating kernel.
-    if source_len == target_len {
-        return Taps {
-            first: target as usize,
-            weights: vec![1.0],
-        };
+impl TapTable {
+    fn build(source_len: u32, target_len: u32, start: u32, count: u32) -> Self {
+        let mut ranges = Vec::with_capacity(count as usize);
+        let mut weights = Vec::new();
+        // An unchanged axis must not acquire the small residual blur/sharpening
+        // of this finite approximation to the exact interpolating kernel.
+        if source_len == target_len {
+            weights.reserve_exact(count as usize);
+            for offset in 0..count {
+                ranges.push(TapRange {
+                    first: (start + offset) as usize,
+                    offset: weights.len(),
+                    len: 1,
+                });
+                weights.push(1.0);
+            }
+            return Self { ranges, weights };
+        }
+        let scale = f64::from(source_len) / f64::from(target_len);
+        let stretch = scale.max(1.0);
+        let radius = 4.5 * stretch;
+        let est_per_sample = (2.0 * radius).ceil() as usize + 2;
+        weights.reserve(est_per_sample.saturating_mul(count as usize));
+        let mut scratch = Vec::with_capacity(est_per_sample);
+        for offset in 0..count {
+            let target = start + offset;
+            let center = (f64::from(target) + 0.5) * scale - 0.5;
+            let first = ((center - radius).ceil() as i64).max(0);
+            let last = ((center + radius).floor() as i64).min(i64::from(source_len) - 1);
+            scratch.clear();
+            let mut sum = 0.0_f64;
+            for i in first..=last {
+                let weight = kernel((i as f64 - center) / stretch);
+                sum += weight;
+                scratch.push(weight);
+            }
+            let weight_offset = weights.len();
+            for &weight in &scratch {
+                weights.push((weight / sum) as f32);
+            }
+            ranges.push(TapRange {
+                first: first as usize,
+                offset: weight_offset,
+                len: scratch.len(),
+            });
+        }
+        Self { ranges, weights }
     }
-    let scale = f64::from(source_len) / f64::from(target_len);
-    let stretch = scale.max(1.0);
-    let center = (f64::from(target) + 0.5) * scale - 0.5;
-    let radius = 4.5 * stretch;
-    let first = ((center - radius).ceil() as i64).max(0);
-    let last = ((center + radius).floor() as i64).min(i64::from(source_len) - 1);
-    let taps: Vec<f64> = (first..=last)
-        .map(|i| kernel((i as f64 - center) / stretch))
-        .collect();
-    let sum: f64 = taps.iter().sum();
-    Taps {
-        first: first as usize,
-        weights: taps.iter().map(|weight| (weight / sum) as f32).collect(),
+
+    fn as_slice(&self) -> TapSlice<'_> {
+        TapSlice {
+            ranges: &self.ranges,
+            weights: &self.weights,
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+struct TapSlice<'a> {
+    ranges: &'a [TapRange],
+    weights: &'a [f32],
+}
+
+impl<'a> TapSlice<'a> {
+    fn weights_for(&self, tap: TapRange) -> &'a [f32] {
+        &self.weights[tap.offset..tap.offset + tap.len]
+    }
+}
+
+struct FilteredRow {
+    data: Vec<f32>,
+    opaque: bool,
 }
 
 // Below this many output rows a band is not worth its own thread.
 const MIN_BAND_ROWS: usize = 32;
 
-/// Filter `y_taps.len()` output rows into `output`. Horizontally filtered
+/// Filter `y_taps.ranges.len()` output rows into `output`. Horizontally filtered
 /// source rows are kept only while a later output row still needs them.
 fn filter_band(
     pixels: &[u8],
     width: usize,
-    x_taps: &[Taps],
-    y_taps: &[Taps],
+    x_taps: TapSlice<'_>,
+    y_taps: TapSlice<'_>,
     output: &mut [u8],
+    cancellation: &DecodeCancellation,
 ) -> Result<(), ImageLoadError> {
-    let row_len = x_taps.len() * 4;
-    let span_start = x_taps.iter().map(|t| t.first).min().unwrap_or(0);
+    let row_len = x_taps.ranges.len() * 4;
+    let span_start = x_taps.ranges.iter().map(|t| t.first).min().unwrap_or(0);
     let span_end = x_taps
+        .ranges
         .iter()
-        .map(|t| t.first + t.weights.len())
+        .map(|t| t.first + t.len)
         .max()
         .unwrap_or(0);
-    // One source row, premultiplied, so the horizontal taps are plain sums.
-    let mut line = allocate::<f32>((span_end - span_start) * 4)?;
-    let mut rows = std::collections::VecDeque::<Vec<f32>>::new();
-    let mut spare = Vec::new();
+    let span_bytes = (span_end - span_start) * 4;
+    // One source row, premultiplied when translucent, so horizontal taps are plain sums.
+    let mut line = allocate::<f32>(span_bytes)?;
+    let mut rows = std::collections::VecDeque::<FilteredRow>::new();
+    let mut spare = Vec::<Vec<f32>>::new();
     let mut base = 0;
     let mut sums = allocate::<f32>(row_len)?;
-    for (taps, out) in y_taps.iter().zip(output.chunks_exact_mut(row_len)) {
+    for (&taps, out) in y_taps.ranges.iter().zip(output.chunks_exact_mut(row_len)) {
+        if cancellation.is_cancelled() {
+            return Err(ImageLoadError::Cancelled);
+        }
         while base < taps.first {
             match rows.pop_front() {
-                Some(row) => spare.push(row),
+                Some(row) => spare.push(row.data),
                 None => {
                     base = taps.first;
                     break;
@@ -91,47 +153,92 @@ fn filter_band(
             }
             base += 1;
         }
-        for src_y in base + rows.len()..taps.first + taps.weights.len() {
+        for src_y in base + rows.len()..taps.first + taps.len {
             let start = (src_y * width + span_start) * 4;
-            for (dst, src) in line
-                .chunks_exact_mut(4)
-                .zip(pixels[start..].chunks_exact(4))
-            {
-                let alpha = f32::from(src[3]) / 255.0;
-                for c in 0..3 {
-                    dst[c] = f32::from(src[c]) * alpha;
-                }
-                dst[3] = f32::from(src[3]);
-            }
+            let src_span = &pixels[start..start + span_bytes];
+            let opaque = src_span.chunks_exact(4).all(|pixel| pixel[3] == 255);
             let mut row = match spare.pop() {
                 Some(row) => row,
                 None => allocate::<f32>(row_len)?,
             };
-            for (dst, horizontal) in row.chunks_exact_mut(4).zip(x_taps) {
-                let mut channels = [0.0_f32; 4];
-                let start = (horizontal.first - span_start) * 4;
-                for (src, &weight) in line[start..].chunks_exact(4).zip(&horizontal.weights) {
-                    for c in 0..4 {
-                        channels[c] += src[c] * weight;
-                    }
+            if opaque {
+                for (dst, src) in line.chunks_exact_mut(4).zip(src_span.chunks_exact(4)) {
+                    dst[0] = f32::from(src[0]);
+                    dst[1] = f32::from(src[1]);
+                    dst[2] = f32::from(src[2]);
+                    dst[3] = 255.0;
                 }
-                dst.copy_from_slice(&channels);
+                for (dst, &horizontal) in row.chunks_exact_mut(4).zip(x_taps.ranges) {
+                    let mut channels = [0.0_f32; 3];
+                    let offset = (horizontal.first - span_start) * 4;
+                    for (src, &weight) in line[offset..]
+                        .chunks_exact(4)
+                        .zip(x_taps.weights_for(horizontal))
+                    {
+                        channels[0] += src[0] * weight;
+                        channels[1] += src[1] * weight;
+                        channels[2] += src[2] * weight;
+                    }
+                    dst[0] = channels[0];
+                    dst[1] = channels[1];
+                    dst[2] = channels[2];
+                    dst[3] = 255.0;
+                }
+            } else {
+                for (dst, src) in line.chunks_exact_mut(4).zip(src_span.chunks_exact(4)) {
+                    let alpha = f32::from(src[3]) / 255.0;
+                    for c in 0..3 {
+                        dst[c] = f32::from(src[c]) * alpha;
+                    }
+                    dst[3] = f32::from(src[3]);
+                }
+                for (dst, &horizontal) in row.chunks_exact_mut(4).zip(x_taps.ranges) {
+                    let mut channels = [0.0_f32; 4];
+                    let offset = (horizontal.first - span_start) * 4;
+                    for (src, &weight) in line[offset..]
+                        .chunks_exact(4)
+                        .zip(x_taps.weights_for(horizontal))
+                    {
+                        for c in 0..4 {
+                            channels[c] += src[c] * weight;
+                        }
+                    }
+                    dst.copy_from_slice(&channels);
+                }
             }
-            rows.push_back(row);
+            rows.push_back(FilteredRow { data: row, opaque });
         }
+        let out_opaque = rows
+            .iter()
+            .skip(taps.first - base)
+            .take(taps.len)
+            .all(|row| row.opaque);
         sums.fill(0.0);
-        for (row, &weight) in rows.iter().skip(taps.first - base).zip(&taps.weights) {
-            for (sum, value) in sums.iter_mut().zip(row) {
+        for (row, &weight) in rows
+            .iter()
+            .skip(taps.first - base)
+            .zip(y_taps.weights_for(taps))
+        {
+            for (sum, &value) in sums.iter_mut().zip(&row.data) {
                 *sum += value * weight;
             }
         }
-        for (dst, channels) in out.chunks_exact_mut(4).zip(sums.chunks_exact(4)) {
-            dst[3] = channels[3].clamp(0.0, 255.0).round() as u8;
-            if dst[3] > 0 {
-                for c in 0..3 {
-                    dst[c] = (channels[c] * 255.0 / channels[3])
-                        .clamp(0.0, 255.0)
-                        .round() as u8;
+        if out_opaque {
+            for (dst, channels) in out.chunks_exact_mut(4).zip(sums.chunks_exact(4)) {
+                dst[0] = channels[0].clamp(0.0, 255.0).round() as u8;
+                dst[1] = channels[1].clamp(0.0, 255.0).round() as u8;
+                dst[2] = channels[2].clamp(0.0, 255.0).round() as u8;
+                dst[3] = 255;
+            }
+        } else {
+            for (dst, channels) in out.chunks_exact_mut(4).zip(sums.chunks_exact(4)) {
+                dst[3] = channels[3].clamp(0.0, 255.0).round() as u8;
+                if dst[3] > 0 {
+                    for c in 0..3 {
+                        dst[c] = (channels[c] * 255.0 / channels[3])
+                            .clamp(0.0, 255.0)
+                            .round() as u8;
+                    }
                 }
             }
         }
@@ -144,18 +251,30 @@ fn filter_band(
 fn filter_rows(
     pixels: &[u8],
     width: usize,
-    x_taps: &[Taps],
-    y_taps: &[Taps],
+    x_taps: TapSlice<'_>,
+    y_taps: TapSlice<'_>,
     output: &mut [u8],
     bands: usize,
+    cancellation: &DecodeCancellation,
 ) -> Result<(), ImageLoadError> {
-    let band_rows = y_taps.len().div_ceil(bands.max(1)).max(1);
-    let row_len = x_taps.len() * 4;
+    let bands = bands.max(1);
+    let band_rows = y_taps.ranges.len().div_ceil(bands).max(1);
+    if bands == 1 || y_taps.ranges.len() <= band_rows {
+        return filter_band(pixels, width, x_taps, y_taps, output, cancellation);
+    }
+    let row_len = x_taps.ranges.len() * 4;
     std::thread::scope(|scope| {
         let jobs: Vec<_> = y_taps
+            .ranges
             .chunks(band_rows)
             .zip(output.chunks_mut(band_rows * row_len))
-            .map(|(taps, out)| scope.spawn(move || filter_band(pixels, width, x_taps, taps, out)))
+            .map(|(ranges, out)| {
+                let band_y = TapSlice {
+                    ranges,
+                    weights: y_taps.weights,
+                };
+                scope.spawn(move || filter_band(pixels, width, x_taps, band_y, out, cancellation))
+            })
             .collect();
         jobs.into_iter()
             .try_for_each(|job| job.join().expect("Magic Kernel Sharp band panicked"))
@@ -186,6 +305,25 @@ pub fn resize_magic_kernel_sharp_region(
     target: (u32, u32),
     region: super::ImagePixelRect,
 ) -> Result<DecodedImage, ImageLoadError> {
+    resize_magic_kernel_sharp_region_with_cancellation(
+        pixels,
+        source,
+        target,
+        region,
+        &DecodeCancellation::default(),
+    )
+}
+
+pub fn resize_magic_kernel_sharp_region_with_cancellation(
+    pixels: &[u8],
+    source: (u32, u32),
+    target: (u32, u32),
+    region: super::ImagePixelRect,
+    cancellation: &DecodeCancellation,
+) -> Result<DecodedImage, ImageLoadError> {
+    if cancellation.is_cancelled() {
+        return Err(ImageLoadError::Cancelled);
+    }
     let (width, height) = source;
     let (target_width, target_height) = target;
     let valid = width > 0
@@ -218,21 +356,28 @@ pub fn resize_magic_kernel_sharp_region(
     let mut output = allocate::<u8>(output_len)?;
     if source == target {
         for y in 0..region.height as usize {
+            if cancellation.is_cancelled() {
+                return Err(ImageLoadError::Cancelled);
+            }
             let src = ((region.y as usize + y) * width as usize + region.x as usize) * 4;
             let dst = y * region.width as usize * 4;
             output[dst..dst + region.width as usize * 4]
                 .copy_from_slice(&pixels[src..src + region.width as usize * 4]);
         }
     } else {
-        let x_taps: Vec<_> = (region.x..region.x + region.width)
-            .map(|x| weights(width, target_width, x))
-            .collect();
-        let y_taps: Vec<_> = (region.y..region.y + region.height)
-            .map(|y| weights(height, target_height, y))
-            .collect();
+        let x_taps = TapTable::build(width, target_width, region.x, region.width);
+        let y_taps = TapTable::build(height, target_height, region.y, region.height);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let bands = threads.min(y_taps.len() / MIN_BAND_ROWS).max(1);
-        filter_rows(pixels, width as usize, &x_taps, &y_taps, &mut output, bands)?;
+        let bands = threads.min(y_taps.ranges.len() / MIN_BAND_ROWS).max(1);
+        filter_rows(
+            pixels,
+            width as usize,
+            x_taps.as_slice(),
+            y_taps.as_slice(),
+            &mut output,
+            bands,
+            cancellation,
+        )?;
     }
     Ok(DecodedImage {
         pixels_bgra8: output,
@@ -256,138 +401,5 @@ fn allocate<T: Default + Clone>(len: usize) -> Result<Vec<T>, ImageLoadError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn regional_output_matches_full_resize_at_every_scale() {
-        let pixels: Vec<u8> = (0..13 * 11 * 4).map(|i| ((i * 71) % 256) as u8).collect();
-        for (w, h) in [(7, 5), (31, 29), (13, 11), (13, 31), (31, 11)] {
-            let full = resize(&pixels, 13, 11, w, h).unwrap();
-            for (x, y) in [(0, 0), (w / 2, h / 2), (w - 1, h - 1)] {
-                let region =
-                    super::super::ImagePixelRect::new(x, y, (w - x).min(5), (h - y).min(4));
-                let crop =
-                    resize_magic_kernel_sharp_region(&pixels, (13, 11), (w, h), region).unwrap();
-                for row in 0..region.height as usize {
-                    let start = ((y as usize + row) * w as usize + x as usize) * 4;
-                    let dst = row * region.width as usize * 4;
-                    assert_eq!(
-                        &crop.pixels_bgra8[dst..dst + region.width as usize * 4],
-                        &full.pixels_bgra8[start..start + region.width as usize * 4]
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn banded_output_matches_a_single_band_when_enlarging_and_reducing() {
-        let pixels: Vec<u8> = (0..40 * 50 * 4).map(|i| ((i * 37) % 256) as u8).collect();
-        for (w, h) in [(90u32, 131u32), (17, 23)] {
-            let x_taps: Vec<_> = (0..w).map(|x| weights(40, w, x)).collect();
-            let y_taps: Vec<_> = (0..h).map(|y| weights(50, h, y)).collect();
-            let mut single = vec![0; (w * h * 4) as usize];
-            let mut banded = single.clone();
-            filter_rows(&pixels, 40, &x_taps, &y_taps, &mut single, 1).unwrap();
-            filter_rows(&pixels, 40, &x_taps, &y_taps, &mut banded, 5).unwrap();
-            assert_eq!(single, banded);
-        }
-    }
-
-    #[test]
-    fn invalid_regions_and_sources_return_errors() {
-        for region in [
-            super::super::ImagePixelRect::new(9, 0, 2, 1),
-            super::super::ImagePixelRect::new(u32::MAX, 0, 2, 1),
-            super::super::ImagePixelRect::new(0, 0, 0, 1),
-        ] {
-            assert!(resize_magic_kernel_sharp_region(&[0; 4], (1, 1), (10, 10), region).is_err());
-        }
-        assert!(resize(&[], 0, 0, 1, 1).is_err());
-    }
-
-    #[test]
-    fn full_kernel_matches_magic_convolved_with_seven_tap_sharp() {
-        // Independent construction: quadratic B-spline plus the 2021
-        // discrete Sharp coefficients, rather than the piecewise polynomial.
-        let sharp = [-1.0, 6.0, -35.0, 204.0, -35.0, 6.0, -1.0];
-        for sample in -500..=500 {
-            let x = f64::from(sample) / 100.0;
-            let expected: f64 = sharp
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let t = (x - (i as f64 - 3.0)).abs();
-                    let magic = if t < 0.5 {
-                        0.75 - t * t
-                    } else if t < 1.5 {
-                        0.5 * (t - 1.5).powi(2)
-                    } else {
-                        0.0
-                    };
-                    c / 144.0 * magic
-                })
-                .sum();
-            assert!((kernel(x) - expected).abs() < 1e-12, "x={x}");
-        }
-    }
-
-    #[test]
-    fn identity_preserves_all_bytes_including_hidden_colors() {
-        let pixels = [255, 7, 19, 0, 30, 90, 170, 128, 0, 255, 0, 255];
-        assert_eq!(resize(&pixels, 3, 1, 3, 1).unwrap().pixels_bgra8, pixels);
-    }
-
-    #[test]
-    fn alpha_ringing_preserves_visible_color() {
-        let pixels = [40, 80, 120, 0, 40, 80, 120, 255];
-        let result = resize(&pixels, 2, 1, 32, 1).unwrap();
-        for p in result.pixels_bgra8.chunks_exact(4) {
-            if p[3] != 0 {
-                assert_eq!(&p[..3], &[40, 80, 120]);
-            } else {
-                assert_eq!(&p[..3], &[0, 0, 0]);
-            }
-        }
-    }
-
-    #[test]
-    fn reduction_suppresses_checkerboard_aliasing() {
-        let pixels: Vec<u8> = (0..64)
-            .flat_map(|i| {
-                let value = if i % 2 == 0 { 0 } else { 255 };
-                [value, value, value, 255]
-            })
-            .collect();
-        let result = resize(&pixels, 64, 1, 8, 1).unwrap();
-        for p in result.pixels_bgra8.chunks_exact(4).skip(2).take(4) {
-            assert!((i32::from(p[0]) - 128).abs() <= 1);
-            assert_eq!(p[3], 255);
-        }
-    }
-
-    #[test]
-    fn constant_image_stays_constant_at_both_scales() {
-        let pixels = [40, 80, 160, 255].repeat(16);
-        for (width, height) in [(2, 2), (9, 7)] {
-            let resized = resize(&pixels, 4, 4, width, height).unwrap();
-            assert!(resized
-                .pixels_bgra8
-                .chunks_exact(4)
-                .all(|p| p == [40, 80, 160, 255]));
-        }
-    }
-
-    #[test]
-    fn transparent_colors_do_not_bleed_into_opaque_pixels() {
-        let pixels = [255, 0, 0, 0, 0, 0, 255, 255];
-        let resized = resize(&pixels, 2, 1, 7, 1).unwrap();
-        for pixel in resized.pixels_bgra8.chunks_exact(4) {
-            if pixel[3] > 0 {
-                assert_eq!(pixel[0], 0);
-                assert_eq!(pixel[1], 0);
-            }
-        }
-    }
-}
+#[path = "magic_kernel_sharp_tests.rs"]
+mod tests;

@@ -97,47 +97,77 @@ impl LargeImageRaster {
         let tile = level
             .tile_rect_with_gutter(coordinate, gutter)
             .ok_or(LargeImageError::InvalidTileCoordinate)?;
-        let len = usize::try_from(
-            u64::from(tile.width)
-                .checked_mul(u64::from(tile.height))
-                .and_then(|pixels| pixels.checked_mul(4))
-                .ok_or(LargeImageError::SizeOverflow)?,
-        )
-        .map_err(|_| LargeImageError::SizeOverflow)?;
+        let row_bytes = usize::try_from(tile.width)
+            .ok()
+            .and_then(|width| width.checked_mul(4))
+            .ok_or(LargeImageError::SizeOverflow)?;
+        let len = row_bytes
+            .checked_mul(usize::try_from(tile.height).map_err(|_| LargeImageError::SizeOverflow)?)
+            .ok_or(LargeImageError::SizeOverflow)?;
         let mut pixels = vec![0_u8; len];
-        for output_y in 0..tile.height {
-            if cancellation.is_cancelled() {
-                return Err(LargeImageError::Cancelled);
-            }
-            let source_y = tile
-                .y
-                .checked_add(output_y)
-                .and_then(|value| value.checked_mul(level.divisor()))
-                .map(|value| value.min(self.layout.height() - 1))
+        if level.divisor() == 1 {
+            let source_x_start = usize::try_from(tile.x)
+                .ok()
+                .and_then(|x| x.checked_mul(4))
                 .ok_or(LargeImageError::SizeOverflow)?;
-            let source_row = self
-                .reader
-                .row(source_y)
-                .ok_or(LargeImageError::InvalidPixelData)?;
-            for output_x in 0..tile.width {
-                let source_x = tile
-                    .x
-                    .checked_add(output_x)
+            let source_x_end = source_x_start
+                .checked_add(row_bytes)
+                .ok_or(LargeImageError::SizeOverflow)?;
+            for output_y in 0..tile.height {
+                if cancellation.is_cancelled() {
+                    return Err(LargeImageError::Cancelled);
+                }
+                let source_y = tile
+                    .y
+                    .checked_add(output_y)
+                    .ok_or(LargeImageError::SizeOverflow)?;
+                let source_row = self
+                    .reader
+                    .row(source_y)
+                    .ok_or(LargeImageError::InvalidPixelData)?;
+                let src_slice = source_row
+                    .get(source_x_start..source_x_end)
+                    .ok_or(LargeImageError::InvalidPixelData)?;
+                let dst_start = usize::try_from(output_y)
+                    .ok()
+                    .and_then(|y| y.checked_mul(row_bytes))
+                    .ok_or(LargeImageError::SizeOverflow)?;
+                pixels[dst_start..dst_start + row_bytes].copy_from_slice(src_slice);
+            }
+        } else {
+            for output_y in 0..tile.height {
+                if cancellation.is_cancelled() {
+                    return Err(LargeImageError::Cancelled);
+                }
+                let source_y = tile
+                    .y
+                    .checked_add(output_y)
                     .and_then(|value| value.checked_mul(level.divisor()))
-                    .map(|value| value.min(self.layout.width() - 1))
+                    .map(|value| value.min(self.layout.height() - 1))
                     .ok_or(LargeImageError::SizeOverflow)?;
-                let source = usize::try_from(source_x)
+                let source_row = self
+                    .reader
+                    .row(source_y)
+                    .ok_or(LargeImageError::InvalidPixelData)?;
+                let dst_row_start = usize::try_from(output_y)
                     .ok()
-                    .and_then(|value| value.checked_mul(4))
+                    .and_then(|y| y.checked_mul(row_bytes))
                     .ok_or(LargeImageError::SizeOverflow)?;
-                let destination = usize::try_from(output_y)
-                    .ok()
-                    .and_then(|row| row.checked_mul(usize::try_from(tile.width).ok()?))
-                    .and_then(|pixel| pixel.checked_add(usize::try_from(output_x).ok()?))
-                    .and_then(|pixel| pixel.checked_mul(4))
-                    .ok_or(LargeImageError::SizeOverflow)?;
-                pixels[destination..destination + 4]
-                    .copy_from_slice(&source_row[source..source + 4]);
+                for output_x in 0..tile.width {
+                    let source_x = tile
+                        .x
+                        .checked_add(output_x)
+                        .and_then(|value| value.checked_mul(level.divisor()))
+                        .map(|value| value.min(self.layout.width() - 1))
+                        .ok_or(LargeImageError::SizeOverflow)?;
+                    let source = usize::try_from(source_x)
+                        .ok()
+                        .and_then(|value| value.checked_mul(4))
+                        .ok_or(LargeImageError::SizeOverflow)?;
+                    let destination = dst_row_start + (output_x as usize) * 4;
+                    pixels[destination..destination + 4]
+                        .copy_from_slice(&source_row[source..source + 4]);
+                }
             }
         }
         Ok(DecodedImage {
@@ -160,7 +190,7 @@ pub fn build_large_image_raster(
     let format = image_reader.format();
     let (width, height) = image_reader.into_dimensions()?;
     let layout = RasterLayout::new(width, height)?;
-    let key = RasterCacheKey::from_source(path)?;
+    let key = RasterCacheKey::from_source_with_dimensions(path, width, height)?;
     let finished = cache_dir.join(format!("{}.bgra", key.as_str()));
     if let Ok(reader) = RasterCacheReader::open(&finished, layout) {
         return Ok(LargeImageRaster {

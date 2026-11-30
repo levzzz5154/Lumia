@@ -1,22 +1,44 @@
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
-use exif::{Exif, Field, Rational, Tag, Value};
+use exif::{Exif, Field, In, Rational, Tag, Value};
 
 use super::{ExifMetadata, GpsCoordinates};
 
-pub(super) fn read_exif_metadata(path: &Path) -> ExifMetadata {
-    let chroma_subsampling = read_jpeg_chroma_subsampling(path);
+pub fn read_exif_orientation_from_path(path: &Path) -> u16 {
     let Ok(file) = File::open(path) else {
+        return 1;
+    };
+    let mut reader = BufReader::new(file);
+    read_exif_orientation_from_reader(&mut reader)
+}
+
+pub(super) fn read_exif_orientation_from_reader<R: BufRead + Seek>(reader: &mut R) -> u16 {
+    let Ok(exif) = exif::Reader::new().read_from_container(reader) else {
+        return 1;
+    };
+    exif.get_field(Tag::Orientation, In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0))
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|value| (1..=8).contains(value))
+        .unwrap_or(1)
+}
+
+pub(super) fn read_exif_metadata(path: &Path) -> ExifMetadata {
+    let Ok(file) = File::open(path) else {
+        return ExifMetadata::default();
+    };
+    let mut reader = BufReader::new(file);
+    let chroma_subsampling = read_jpeg_chroma_subsampling_from_reader(&mut reader);
+    if reader.seek(SeekFrom::Start(0)).is_err() {
         return ExifMetadata {
             chroma_subsampling,
             ..ExifMetadata::default()
         };
-    };
-    let mut reader = BufReader::new(file);
+    }
     let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
         return ExifMetadata {
             chroma_subsampling,
@@ -98,7 +120,12 @@ fn rational_value(value: Rational) -> Option<f64> {
 
 fn format_exif_datetime(value: String) -> String {
     let bytes = value.as_bytes();
-    if bytes.len() >= 10 && bytes[4] == b':' && bytes[7] == b':' {
+    if bytes.len() >= 10
+        && bytes[..10].is_ascii()
+        && value.is_char_boundary(10)
+        && bytes[4] == b':'
+        && bytes[7] == b':'
+    {
         format!(
             "{}/{}/{}{}",
             &value[..4],
@@ -219,8 +246,7 @@ fn color_space(exif: &Exif) -> Option<String> {
     }
 }
 
-fn read_jpeg_chroma_subsampling(path: &Path) -> Option<String> {
-    let mut reader = BufReader::new(File::open(path).ok()?);
+fn read_jpeg_chroma_subsampling_from_reader<R: Read + Seek>(reader: &mut R) -> Option<String> {
     let mut signature = [0_u8; 2];
     reader.read_exact(&mut signature).ok()?;
     if signature != [0xff, 0xd8] {
@@ -309,6 +335,44 @@ mod tests {
     fn reads_jpeg_chroma_subsampling() {
         let yuv420 = [8, 0, 16, 0, 16, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1];
         assert_eq!(chroma_subsampling_from_sof(&yuv420), Some("YUV420"));
+    }
+
+    #[test]
+    fn format_exif_datetime_handles_multibyte_utf8_at_byte_ten_without_panicking() {
+        assert_eq!(format_exif_datetime("2023:06:日".to_owned()), "2023:06:日");
+        assert_eq!(
+            format_exif_datetime("2023:06:09日".to_owned()),
+            "2023/06/09日"
+        );
+    }
+
+    #[test]
+    fn reads_exif_orientation_from_jpeg_app1_and_defaults_to_one() {
+        // Minimal JPEG containing SOI + APP1 Exif (little-endian TIFF IFD0 Orientation=6) + EOI
+        let tiff: [u8; 26] = [
+            b'I', b'I', 0x2a, 0x00, // little-endian TIFF magic
+            0x08, 0x00, 0x00, 0x00, // IFD0 offset = 8
+            0x01, 0x00, // 1 entry
+            0x12, 0x01, // tag = Orientation (0x0112)
+            0x03, 0x00, // type = SHORT (3)
+            0x01, 0x00, 0x00, 0x00, // count = 1
+            0x06, 0x00, 0x00, 0x00, // value = 6
+            0x00, 0x00, 0x00, 0x00, // next IFD = 0
+        ];
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1];
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xff, 0xd9]);
+
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), &jpeg).unwrap();
+        assert_eq!(read_exif_orientation_from_path(temp.path()), 6);
+
+        let plain = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(plain.path(), b"not an exif image").unwrap();
+        assert_eq!(read_exif_orientation_from_path(plain.path()), 1);
     }
 
     #[test]

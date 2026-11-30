@@ -1,15 +1,18 @@
 use std::{
-    collections::hash_map::DefaultHasher,
     fs::{self, File, OpenOptions},
-    hash::{Hash, Hasher},
     ops::Range,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
 use memmap2::{Mmap, MmapMut};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use super::LargeImageError;
+
+const CACHE_KEY_VERSION: &[u8] = b"lumia-raster-cache-v1";
+const DISK_SPACE_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RasterLayout {
@@ -70,7 +73,16 @@ impl RasterLayout {
 pub(crate) struct RasterCacheKey(String);
 
 impl RasterCacheKey {
+    #[allow(dead_code)]
     pub(crate) fn from_source(path: &Path) -> Result<Self, LargeImageError> {
+        Self::from_source_with_dimensions(path, 0, 0)
+    }
+
+    pub(crate) fn from_source_with_dimensions(
+        path: &Path,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, LargeImageError> {
         let metadata = fs::metadata(path)?;
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let modified = metadata
@@ -79,11 +91,18 @@ impl RasterCacheKey {
             .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
             .map(|value| value.as_nanos())
             .unwrap_or_default();
-        let mut hasher = DefaultHasher::new();
-        canonical.hash(&mut hasher);
-        metadata.len().hash(&mut hasher);
-        modified.hash(&mut hasher);
-        Ok(Self(format!("{:016x}", hasher.finish())))
+        let mut hasher = Sha256::new();
+        hasher.update(CACHE_KEY_VERSION);
+        hasher.update(b"\0");
+        let path_bytes = canonical.as_os_str().as_encoded_bytes();
+        hasher.update((path_bytes.len() as u64).to_le_bytes());
+        hasher.update(path_bytes);
+        hasher.update(metadata.len().to_le_bytes());
+        hasher.update(modified.to_le_bytes());
+        hasher.update(width.to_le_bytes());
+        hasher.update(height.to_le_bytes());
+        let digest = hasher.finalize();
+        Ok(Self(hex::encode(&digest[..16])))
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -91,7 +110,6 @@ impl RasterCacheKey {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn ensure_disk_space(required: u64, available: u64) -> Result<(), LargeImageError> {
     if required > available {
         Err(LargeImageError::InsufficientDiskSpace {
@@ -101,6 +119,65 @@ pub(crate) fn ensure_disk_space(required: u64, available: u64) -> Result<(), Lar
     } else {
         Ok(())
     }
+}
+
+pub(crate) fn ensure_disk_space_for_dir(dir: &Path, required: u64) -> Result<(), LargeImageError> {
+    if let Some(available) = available_disk_space(dir) {
+        let required_with_headroom = required.saturating_add(DISK_SPACE_HEADROOM_BYTES);
+        ensure_disk_space(required_with_headroom, available)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn available_disk_space(dir: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is valid
+    // writable memory for `libc::statvfs`.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `libc::statvfs` succeeded and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let blocks = stat.f_bavail as u64;
+    blocks.checked_mul(block_size)
+}
+
+#[cfg(windows)]
+pub(crate) fn available_disk_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free_bytes_available = 0_u64;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `free_bytes_available` is
+    // valid writable storage for `GetDiskFreeSpaceExW`.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes_available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free_bytes_available)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn available_disk_space(_dir: &Path) -> Option<u64> {
+    None
 }
 
 pub(crate) struct RasterCacheWriter {
@@ -120,18 +197,31 @@ impl RasterCacheWriter {
     ) -> Result<Self, LargeImageError> {
         validate_cache_key(key)?;
         fs::create_dir_all(cache_dir)?;
-        let partial_path = cache_dir.join(format!("{key}.bgra.part"));
+        let required = u64::try_from(layout.len()).map_err(|_| LargeImageError::SizeOverflow)?;
+        ensure_disk_space_for_dir(cache_dir, required)?;
+        let partial_path = cache_dir.join(format!("{key}.{}.bgra.part", Uuid::now_v7()));
         let finished_path = cache_dir.join(format!("{key}.bgra"));
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&partial_path)?;
-        file.set_len(u64::try_from(layout.len()).map_err(|_| LargeImageError::SizeOverflow)?)?;
-        // SAFETY: the file is held open for the mapping lifetime and its length is
-        // fixed to exactly `layout.len` before the mapping is created.
-        let map = unsafe { MmapMut::map_mut(&file)? };
+        if let Err(error) = file.set_len(required) {
+            drop(file);
+            let _ = fs::remove_file(&partial_path);
+            return Err(error.into());
+        }
+        // SAFETY: the file is exclusively created via `create_new(true)`, held
+        // open for the mapping lifetime, and fixed to exactly `layout.len`
+        // before the mapping is created.
+        let map = match unsafe { MmapMut::map_mut(&file) } {
+            Ok(map) => map,
+            Err(error) => {
+                drop(file);
+                let _ = fs::remove_file(&partial_path);
+                return Err(error.into());
+            }
+        };
         Ok(Self {
             map: Some(map),
             file: Some(file),
@@ -163,13 +253,42 @@ impl RasterCacheWriter {
         }
         drop(self.map.take());
         drop(self.file.take());
-        if self.finished_path.exists() {
-            fs::remove_file(&self.finished_path)?;
-        }
-        fs::rename(&self.partial_path, &self.finished_path)?;
+        replace_file(&self.partial_path, &self.finished_path)?;
         self.finished = true;
         Ok(self.finished_path.clone())
     }
+}
+
+#[cfg(unix)]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+
+    let from_wide: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_wide: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both paths are valid NUL-terminated UTF-16 buffers.
+    let ok = unsafe {
+        MoveFileExW(
+            from_wide.as_ptr(),
+            to_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
 }
 
 impl Drop for RasterCacheWriter {
@@ -253,13 +372,19 @@ mod tests {
     }
 
     #[test]
-    fn cache_key_changes_when_source_changes() {
+    fn cache_key_is_sha256_and_changes_with_source_or_dimensions() {
         let dir = temp_dir("key");
         fs::create_dir_all(&dir).unwrap();
         let source = dir.join("image.png");
         fs::write(&source, b"one").unwrap();
         let first = RasterCacheKey::from_source(&source).unwrap();
-        assert_eq!(first.as_str().len(), 16);
+        assert_eq!(first.as_str().len(), 32);
+        assert!(first.as_str().bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(first, RasterCacheKey::from_source(&source).unwrap());
+        let sized_a = RasterCacheKey::from_source_with_dimensions(&source, 100, 200).unwrap();
+        let sized_b = RasterCacheKey::from_source_with_dimensions(&source, 200, 100).unwrap();
+        assert_ne!(first, sized_a);
+        assert_ne!(sized_a, sized_b);
         fs::write(&source, b"different length").unwrap();
         let second = RasterCacheKey::from_source(&source).unwrap();
         assert_ne!(first, second);
@@ -276,6 +401,28 @@ mod tests {
                 available: 100
             })
         ));
+        let available = available_disk_space(&std::env::temp_dir());
+        assert!(available.is_some_and(|bytes| bytes > 0));
+    }
+
+    #[test]
+    fn concurrent_writers_use_unique_partial_paths() {
+        let dir = temp_dir("unique-partial");
+        fs::create_dir_all(&dir).unwrap();
+        let layout = RasterLayout::new(2, 2).unwrap();
+        let first = RasterCacheWriter::create(&dir, "same_key", layout).unwrap();
+        let second = RasterCacheWriter::create(&dir, "same_key", layout).unwrap();
+        assert_ne!(first.partial_path(), second.partial_path());
+        assert!(first.partial_path().exists());
+        assert!(second.partial_path().exists());
+        let p1 = first.partial_path().to_path_buf();
+        let p2 = second.partial_path().to_path_buf();
+        drop(first);
+        assert!(!p1.exists());
+        assert!(p2.exists());
+        second.finish().unwrap();
+        assert!(!p2.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

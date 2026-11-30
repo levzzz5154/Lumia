@@ -84,15 +84,20 @@ impl AnnotationDocument {
     }
 
     pub fn rotate_by(&mut self, quarter_turns: u8, width: u32, height: u32) {
+        let turns = quarter_turns % 4;
+        if turns == 0 || width == 0 || height == 0 {
+            return;
+        }
         let mut width = width as f32;
         let mut height = height as f32;
-        for _ in 0..quarter_turns % 4 {
+        for _ in 0..turns {
+            let (new_w, new_h) = (height, width);
             for item in self.items.iter_mut().chain(self.redo.iter_mut()) {
                 match item {
                     Annotation::Text { x, y, .. } | Annotation::Step { x, y, .. } => {
-                        let old_x = *x;
-                        *x = height - *y;
-                        *y = old_x;
+                        let (old_x, old_y) = (*x, *y);
+                        *x = clamp_finite(height - old_y, 0.0, new_w);
+                        *y = clamp_finite(old_x, 0.0, new_h);
                     }
                     Annotation::Rectangle {
                         x,
@@ -102,15 +107,27 @@ impl AnnotationDocument {
                         ..
                     } => {
                         let (old_x, old_y, old_w, old_h) = (*x, *y, *w, *h);
-                        *x = height - (old_y + old_h);
-                        *y = old_x;
-                        *w = old_h;
-                        *h = old_w;
+                        let x0 = clamp_finite(height - (old_y + old_h), 0.0, new_w);
+                        let y0 = clamp_finite(old_x, 0.0, new_h);
+                        let x1 = clamp_finite(height - old_y, x0, new_w);
+                        let y1 = clamp_finite(old_x + old_w, y0, new_h);
+                        *x = x0;
+                        *y = y0;
+                        *w = x1 - x0;
+                        *h = y1 - y0;
                     }
                 }
             }
             std::mem::swap(&mut width, &mut height);
         }
+    }
+}
+
+fn clamp_finite(value: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        min
     }
 }
 
@@ -250,5 +267,45 @@ mod tests {
         assert_eq!(document.next_step_number(), 1);
         document.place(step_marker(1));
         assert_eq!(document.next_step_number(), 2);
+    }
+
+    #[test]
+    fn rotation_clamps_out_of_bounds_annotations_within_rotated_image() {
+        let mut document = AnnotationDocument::default();
+        document.place(Annotation::Text {
+            text: "edge".to_string(),
+            x: 120.0,
+            y: 70.0,
+            font_size: 24.0,
+            color: 0xffffff,
+            opacity: 1.0,
+        });
+        document.place(Annotation::Rectangle {
+            x: 80.0,
+            y: 40.0,
+            width: 50.0,
+            height: 30.0,
+            stroke_width: 2.0,
+            color: 0xff0000,
+            opacity: 1.0,
+        });
+        document.rotate_by(1, 100, 50);
+        let Annotation::Text { x, y, .. } = &document.items()[0] else {
+            panic!("expected text");
+        };
+        assert!((0.0..=50.0).contains(x) && (0.0..=100.0).contains(y));
+        assert_eq!((*x, *y), (0.0, 100.0));
+
+        let Annotation::Rectangle {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } = &document.items()[1]
+        else {
+            panic!("expected rect");
+        };
+        assert!(*x >= 0.0 && *y >= 0.0 && *x + *width <= 50.0 && *y + *height <= 100.0);
     }
 }

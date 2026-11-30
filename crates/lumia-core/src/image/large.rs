@@ -242,7 +242,7 @@ impl TileLevel {
 }
 
 const fn div_ceil(value: u32, divisor: u32) -> u32 {
-    value / divisor + if value % divisor == 0 { 0 } else { 1 }
+    value / divisor + if value.is_multiple_of(divisor) { 0 } else { 1 }
 }
 
 #[cfg(test)]

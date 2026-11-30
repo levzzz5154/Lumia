@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 pub fn large_image_worker_count(available_parallelism: usize) -> usize {
-    available_parallelism.saturating_sub(1).max(1).min(6)
+    available_parallelism.saturating_sub(1).clamp(1, 6)
 }
 
 #[derive(Clone)]

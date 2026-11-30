@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -14,18 +15,20 @@ impl FolderNavigation {
             return Ok(Self::default());
         };
         let mut paths = std::fs::read_dir(parent)?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry.file_type().is_ok_and(|file_type| {
+                    file_type.is_file() || (file_type.is_symlink() && entry.path().is_file())
+                })
+            })
+            .map(|entry| entry.path())
             .filter(|path| {
                 path.extension()
                     .and_then(|extension| extension.to_str())
                     .is_some_and(is_supported_image_extension)
             })
             .collect::<Vec<_>>();
-        paths.sort_by(|left, right| {
-            left.file_name()
-                .and_then(|name| name.to_str())
-                .cmp(&right.file_name().and_then(|name| name.to_str()))
-        });
+        paths.sort_by(|left, right| compare_file_names(left, right));
         Ok(Self { paths })
     }
 
@@ -74,6 +77,55 @@ impl FolderNavigation {
     pub fn paths(&self) -> &[PathBuf] {
         &self.paths
     }
+}
+
+fn compare_file_names(left: &Path, right: &Path) -> Ordering {
+    let left_name = left.file_name().map(|name| name.to_string_lossy());
+    let right_name = right.file_name().map(|name| name.to_string_lossy());
+    match (left_name.as_deref(), right_name.as_deref()) {
+        (Some(a), Some(b)) => natural_cmp_case_insensitive(a, b)
+            .then_with(|| left.file_name().cmp(&right.file_name())),
+        (left_opt, right_opt) => left_opt.cmp(&right_opt),
+    }
+}
+
+fn natural_cmp_case_insensitive(left: &str, right: &str) -> Ordering {
+    let left_bytes = left.as_bytes();
+    let right_bytes = right.as_bytes();
+    let mut li = 0;
+    let mut ri = 0;
+
+    while li < left_bytes.len() && ri < right_bytes.len() {
+        if left_bytes[li].is_ascii_digit() && right_bytes[ri].is_ascii_digit() {
+            let l_start = li;
+            while li < left_bytes.len() && left_bytes[li].is_ascii_digit() {
+                li += 1;
+            }
+            let r_start = ri;
+            while ri < right_bytes.len() && right_bytes[ri].is_ascii_digit() {
+                ri += 1;
+            }
+            let l_sig = left[l_start..li].trim_start_matches('0');
+            let r_sig = right[r_start..ri].trim_start_matches('0');
+            let ord = l_sig.len().cmp(&r_sig.len()).then_with(|| l_sig.cmp(r_sig));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let lc = left[li..].chars().next().unwrap();
+            let rc = right[ri..].chars().next().unwrap();
+            let ord = lc.to_lowercase().cmp(rc.to_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            li += lc.len_utf8();
+            ri += rc.len_utf8();
+        }
+    }
+
+    (li < left_bytes.len())
+        .cmp(&(ri < right_bytes.len()))
+        .then_with(|| left.cmp(right))
 }
 
 #[cfg(test)]
@@ -141,6 +193,44 @@ mod tests {
         assert_eq!(navigation.len(), 2);
         navigation.remove(&dir.join("missing.jpg"));
         assert_eq!(navigation.len(), 2);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scan_skips_directories_and_uses_case_insensitive_natural_sort() {
+        let dir = temp_dir();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("dir.png")).unwrap();
+        std::fs::create_dir(dir.join("nested.jpg")).unwrap();
+        for name in [
+            "img10.png",
+            "img2.png",
+            "IMG1.png",
+            "img20.png",
+            "img02.png",
+        ] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+
+        let navigation = FolderNavigation::scan(&dir.join("img2.png")).unwrap();
+        let names = navigation
+            .paths()
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "IMG1.png",
+                "img02.png",
+                "img2.png",
+                "img10.png",
+                "img20.png"
+            ]
+        );
+        assert!(!navigation.contains(&dir.join("dir.png")));
+        assert!(!navigation.contains(&dir.join("nested.jpg")));
 
         std::fs::remove_dir_all(dir).unwrap();
     }

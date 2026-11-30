@@ -1,13 +1,22 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{BufReader, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
 
 use uuid::Uuid;
 
-use super::metadata::read_exif_metadata;
+use super::{
+    heif::{read_bounded_file, MAX_HEIC_FILE_BYTES},
+    metadata::{read_exif_metadata, read_exif_orientation_from_reader},
+    orientation::oriented_dimensions,
+    probe_animation_format_for_image,
+};
 
 use super::{
-    is_supported_image_extension, probe_animation_format, requires_plugin_preview_extension,
-    ColorDescription, ExifMetadata, ImageDocument, ImageFileMetadata, ImageLoadError,
-    ImageMetadata, ImageProbe, ImageSource, PixelFormat, TransferFunction,
+    is_supported_image_extension, requires_plugin_preview_extension, ColorDescription,
+    ExifMetadata, ImageDocument, ImageFileMetadata, ImageLoadError, ImageMetadata, ImageProbe,
+    ImageSource, PixelFormat, TransferFunction,
 };
 
 impl ImageDocument {
@@ -60,15 +69,12 @@ impl ImageDocument {
             return Err(ImageLoadError::UnsupportedExtension(extension.to_owned()));
         }
 
-        let (metadata, heif_bytes) = if extension.eq_ignore_ascii_case("svg")
+        let (metadata, heif_bytes, guessed_format) = if extension.eq_ignore_ascii_case("svg")
             || requires_plugin_preview_extension(extension)
         {
-            (None, None)
+            (None, None, None)
         } else if extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif") {
-            let file_bytes = std::fs::read(path).map_err(|source| ImageLoadError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            let file_bytes = read_bounded_file(path, MAX_HEIC_FILE_BYTES)?;
             let info = heic::ImageInfo::from_bytes(&file_bytes).map_err(|error| {
                 ImageLoadError::HeifMetadata {
                     path: path.to_path_buf(),
@@ -89,28 +95,41 @@ impl ImageDocument {
                     exif: ExifMetadata::default(),
                 }),
                 Some(file_bytes),
+                None,
             )
         } else {
-            let reader = image::ImageReader::open(path).map_err(|source| ImageLoadError::Io {
+            let file = File::open(path).map_err(|source| ImageLoadError::Io {
                 path: path.to_path_buf(),
                 source,
             })?;
+            let mut buf_reader = BufReader::new(file);
+            let orientation = read_exif_orientation_from_reader(&mut buf_reader);
+            buf_reader
+                .seek(SeekFrom::Start(0))
+                .map_err(|source| ImageLoadError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            let reader = match image::ImageFormat::from_path(path) {
+                Ok(format) => image::ImageReader::with_format(buf_reader, format),
+                Err(_) => image::ImageReader::new(buf_reader),
+            };
             let reader = reader
                 .with_guessed_format()
                 .map_err(|source| ImageLoadError::Io {
                     path: path.to_path_buf(),
                     source,
                 })?;
-            let format_name = reader
-                .format()
-                .map(|format| format!("{format:?}").to_lowercase());
-            let (width, height) =
+            let guessed_format = reader.format();
+            let format_name = guessed_format.map(|format| format!("{format:?}").to_lowercase());
+            let (raw_width, raw_height) =
                 reader
                     .into_dimensions()
                     .map_err(|source| ImageLoadError::Metadata {
                         path: path.to_path_buf(),
                         source,
                     })?;
+            let (width, height) = oriented_dimensions(raw_width, raw_height, orientation);
 
             (
                 Some(ImageMetadata {
@@ -125,10 +144,15 @@ impl ImageDocument {
                     exif: ExifMetadata::default(),
                 }),
                 None,
+                guessed_format,
             )
         };
 
-        let animation = probe_animation_format(path)?;
+        let animation = if metadata.is_some() && heif_bytes.is_none() {
+            probe_animation_format_for_image(path, guessed_format)?
+        } else {
+            None
+        };
 
         Ok(ImageProbe {
             document: Self {

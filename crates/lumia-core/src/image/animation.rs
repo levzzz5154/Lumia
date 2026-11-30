@@ -3,7 +3,7 @@ use std::{fs::File, io::BufReader, path::Path, time::Duration};
 use image::{
     codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder},
     metadata::LoopCount,
-    AnimationDecoder, ImageDecoder, ImageError, Limits,
+    AnimationDecoder, ImageDecoder, ImageError, ImageFormat, Limits,
 };
 
 use super::{
@@ -14,6 +14,26 @@ use super::{
 const MIN_FRAME_DELAY: Duration = Duration::from_millis(10);
 
 pub fn probe_animation_format(path: &Path) -> Result<Option<AnimatedImageFormat>, ImageLoadError> {
+    let guessed = image::ImageReader::open(path)
+        .ok()
+        .and_then(|reader| reader.with_guessed_format().ok())
+        .and_then(|reader| reader.format());
+    probe_animation_format_for_image(path, guessed)
+}
+
+pub fn probe_animation_format_for_image(
+    path: &Path,
+    guessed_format: Option<ImageFormat>,
+) -> Result<Option<AnimatedImageFormat>, ImageLoadError> {
+    if let Some(format) = guessed_format {
+        return match format {
+            ImageFormat::Gif => Ok(Some(AnimatedImageFormat::Gif)),
+            ImageFormat::Png => probe_apng(path),
+            ImageFormat::WebP => probe_animated_webp(path),
+            _ => Ok(None),
+        };
+    }
+
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -22,19 +42,27 @@ pub fn probe_animation_format(path: &Path) -> Result<Option<AnimatedImageFormat>
         return Ok(Some(AnimatedImageFormat::Gif));
     }
     if extension.eq_ignore_ascii_case("png") || extension.eq_ignore_ascii_case("apng") {
-        let reader = open_buffered(path).map_err(|source| animation_error(path, source))?;
-        let decoder = PngDecoder::new(reader).map_err(|source| animation_error(path, source))?;
-        return decoder
-            .is_apng()
-            .map(|animated| animated.then_some(AnimatedImageFormat::Png))
-            .map_err(|source| animation_error(path, source));
+        return probe_apng(path);
     }
     if extension.eq_ignore_ascii_case("webp") {
-        let reader = open_buffered(path).map_err(|source| animation_error(path, source))?;
-        let decoder = WebPDecoder::new(reader).map_err(|source| animation_error(path, source))?;
-        return Ok(decoder.has_animation().then_some(AnimatedImageFormat::WebP));
+        return probe_animated_webp(path);
     }
     Ok(None)
+}
+
+fn probe_apng(path: &Path) -> Result<Option<AnimatedImageFormat>, ImageLoadError> {
+    let reader = open_buffered(path).map_err(|source| animation_error(path, source))?;
+    let decoder = PngDecoder::new(reader).map_err(|source| animation_error(path, source))?;
+    decoder
+        .is_apng()
+        .map(|animated| animated.then_some(AnimatedImageFormat::Png))
+        .map_err(|source| animation_error(path, source))
+}
+
+fn probe_animated_webp(path: &Path) -> Result<Option<AnimatedImageFormat>, ImageLoadError> {
+    let reader = open_buffered(path).map_err(|source| animation_error(path, source))?;
+    let decoder = WebPDecoder::new(reader).map_err(|source| animation_error(path, source))?;
+    Ok(decoder.has_animation().then_some(AnimatedImageFormat::WebP))
 }
 
 pub fn stream_animation_frames(
@@ -78,8 +106,9 @@ pub fn stream_animation_frames(
             max_frame_bytes,
             cancellation,
             || {
-                let decoder = WebPDecoder::new(open_buffered(path)?)?;
+                let mut decoder = WebPDecoder::new(open_buffered(path)?)?;
                 let dimensions = decoder.dimensions();
+                decoder.set_limits(decoder_limits(max_frame_bytes.saturating_mul(3)))?;
                 Ok((decoder, dimensions))
             },
             emit,
@@ -105,6 +134,7 @@ where
         if cancellation.is_cancelled() {
             return Err(ImageLoadError::Cancelled);
         }
+        let mut frames_emitted = 0_usize;
         for frame in decoder.into_frames() {
             if cancellation.is_cancelled() {
                 return Err(ImageLoadError::Cancelled);
@@ -116,12 +146,18 @@ where
             let height = buffer.height();
             validate_frame_budget((width, height), max_frame_bytes)?;
             let decoded = decoded_image_from_rgba(buffer.into_raw(), width, height)?;
+            frames_emitted += 1;
             if !emit(DecodedAnimationFrame {
                 image: decoded,
                 delay,
             }) {
                 return Ok(());
             }
+        }
+        // Stop if a pass yielded zero frames (avoids 100% CPU spin) or at most
+        // one frame (static single-frame image that does not need re-decoding).
+        if frames_emitted <= 1 {
+            return Ok(());
         }
         completed_loops = completed_loops.saturating_add(1);
         if repeat.is_some_and(|repeat| completed_loops >= repeat) {
@@ -371,6 +407,83 @@ mod tests {
         .unwrap();
 
         assert_eq!(frame_count, 2);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn static_single_frame_infinite_gif_stops_after_one_pass() {
+        let path = fixture_path("static-infinite");
+        let file = File::create(&path).unwrap();
+        let mut encoder = GifEncoder::new(file);
+        encoder.set_repeat(Repeat::Infinite).unwrap();
+        encoder
+            .encode_frame(Frame::new(RgbaImage::new(1, 1)))
+            .unwrap();
+        drop(encoder);
+
+        let mut frame_count = 0;
+        stream_animation_frames(
+            &path,
+            AnimatedImageFormat::Gif,
+            16,
+            &DecodeCancellation::default(),
+            |_| {
+                frame_count += 1;
+                true
+            },
+        )
+        .unwrap();
+
+        assert_eq!(frame_count, 1);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn zero_frame_animation_decoder_does_not_spin_forever() {
+        struct EmptyDecoder;
+        impl<'a> AnimationDecoder<'a> for EmptyDecoder {
+            fn loop_count(&self) -> LoopCount {
+                LoopCount::Infinite
+            }
+
+            fn into_frames(self) -> image::Frames<'a> {
+                image::Frames::new(Box::new(std::iter::empty()))
+            }
+        }
+
+        let mut opens = 0_usize;
+        stream_decoder(
+            Path::new("empty.gif"),
+            64,
+            &DecodeCancellation::default(),
+            || {
+                opens += 1;
+                Ok((EmptyDecoder, (1, 1)))
+            },
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(opens, 1);
+    }
+
+    #[test]
+    fn renamed_gif_is_detected_via_magic_bytes() {
+        let path = fixture_path("renamed").with_extension("png");
+        let file = File::create(&path).unwrap();
+        let mut encoder = GifEncoder::new(file);
+        encoder
+            .encode_frame(Frame::new(RgbaImage::new(1, 1)))
+            .unwrap();
+        drop(encoder);
+
+        assert_eq!(
+            probe_animation_format_for_image(&path, Some(ImageFormat::Gif)).unwrap(),
+            Some(AnimatedImageFormat::Gif)
+        );
+        assert_eq!(
+            probe_animation_format(&path).unwrap(),
+            Some(AnimatedImageFormat::Gif)
+        );
         fs::remove_file(path).unwrap();
     }
 }
