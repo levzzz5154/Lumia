@@ -1,7 +1,12 @@
 name: ci
 
 on:
+  push:
+    branches: [master]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   rust:
@@ -14,9 +19,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Install Linux GPUI dependencies
         if: runner.os == 'Linux'
@@ -41,16 +46,28 @@ jobs:
       - name: Verify community index fixture
         if: runner.os == 'Linux'
         run: node scripts/test-update-community-index.mjs
+      - name: Run cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace
-      - name: Build application and plugins
-        run: cargo build -p lumia-app -p lumia-plugin-photoshop -p lumia-plugin-jpeg-xl -p lumia-plugin-jpeg2000 -p lumia-plugin-annotation
+      - name: Security audit (Cargo.lock)
+        if: runner.os == 'Linux'
+        run: |
+          cargo install cargo-audit --locked
+          # RUSTSEC-2026-0194 / -0195 currently remain only in transitive quick-xml
+          # pulled by zbus_xml / platform XML build helpers (never exposed to untrusted input).
+          cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
+      - name: Build application, auxiliary crates, and plugins
+        run: cargo build -p lumia-app -p lumia-svg-thumbnail -p lumia-plugin-photoshop -p lumia-plugin-jpeg-xl -p lumia-plugin-jpeg2000 -p lumia-plugin-annotation -p lumia-plugin-raw
       - name: Verify Windows bundled binaries
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           if (-not (Test-Path target/debug/lumia-app.exe)) {
             throw "Lumia application binary is missing"
+          }
+          if (-not (Test-Path target/debug/lumia_svg_thumbnail.dll)) {
+            throw "SVG thumbnail DLL is missing"
           }
           if (-not (Test-Path target/debug/lumia-plugin-photoshop.exe)) {
             throw "Photoshop plugin binary is missing"

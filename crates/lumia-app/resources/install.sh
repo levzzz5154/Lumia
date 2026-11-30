@@ -9,9 +9,20 @@ set -euo pipefail
 #   ./install.sh --uninstall  Remove Lumia
 
 BIN_DIR="${HOME}/.local/bin"
-APPS_DIR="${HOME}/.local/share/applications"
-ICONS_DIR="${HOME}/.local/share/icons/hicolor/128x128/apps"
-MIME_PACKAGES_DIR="${HOME}/.local/share/mime/packages"
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+APPS_DIR="${DATA_HOME}/applications"
+ICONS_DIR="${DATA_HOME}/icons/hicolor/128x128/apps"
+MIME_PACKAGES_DIR="${DATA_HOME}/mime/packages"
+
+escape_desktop_exec() {
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    value="${value//\`/\\\`}"
+    value="${value//\$/\\\$}"
+    value="${value//%/%%}"
+    printf '%s' "$value"
+}
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PLUGIN_SOURCE_DIR="$SCRIPT_DIR/plugins/lumia-plugin-photoshop"
@@ -77,10 +88,20 @@ install_lumia() {
     chmod +x "$JPEG2000_PLUGIN_INSTALL_DIR/lumia-plugin-jpeg2000"
     echo "  ✓ JPEG 2000 preview plugin installed to $JPEG2000_PLUGIN_INSTALL_DIR"
 
-    # Desktop entry (with absolute path to binary)
+    # Desktop entry (with safely escaped absolute path to binary)
     if [ -f "$SCRIPT_DIR/lumia.desktop" ]; then
-        sed "s|Exec=lumia-app|Exec=${BIN_DIR}/lumia-app|" \
-            "$SCRIPT_DIR/lumia.desktop" > "$APPS_DIR/lumia.desktop"
+        local escaped_bin
+        escaped_bin="$(escape_desktop_exec "${BIN_DIR}/lumia-app")"
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                Exec=lumia-app*)
+                    printf 'Exec="%s"%s\n' "$escaped_bin" "${line#Exec=lumia-app}"
+                    ;;
+                *)
+                    printf '%s\n' "$line"
+                    ;;
+            esac
+        done < "$SCRIPT_DIR/lumia.desktop" > "$APPS_DIR/lumia.desktop"
         echo "  ✓ Desktop entry installed to $APPS_DIR/lumia.desktop"
     else
         echo "  ! lumia.desktop not found — skipping"
@@ -89,7 +110,7 @@ install_lumia() {
     if [ -f "$SCRIPT_DIR/lumia-mime.xml" ]; then
         cp "$SCRIPT_DIR/lumia-mime.xml" "$MIME_PACKAGES_DIR/lumia-image-formats.xml"
         if command -v update-mime-database &>/dev/null; then
-            update-mime-database "${HOME}/.local/share/mime" 2>/dev/null || true
+            update-mime-database "${DATA_HOME}/mime" 2>/dev/null || true
         fi
         echo "  ✓ MIME definitions installed"
     fi
@@ -129,7 +150,7 @@ uninstall_lumia() {
         update-desktop-database "$APPS_DIR" 2>/dev/null || true
     fi
     if command -v update-mime-database &>/dev/null; then
-        update-mime-database "${HOME}/.local/share/mime" 2>/dev/null || true
+        update-mime-database "${DATA_HOME}/mime" 2>/dev/null || true
     fi
 
     echo "Done. Lumia has been removed."

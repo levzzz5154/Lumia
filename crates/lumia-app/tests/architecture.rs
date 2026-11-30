@@ -258,12 +258,117 @@ fn release_metadata_declares_file_association_resources() {
         "public.jpeg",
         "public.png",
         "public.heic",
+        "com.aspirin.lumia.apng",
+        "com.aspirin.lumia.jpeg2000-codestream",
         "com.aspirin.lumia.dds",
         "com.aspirin.lumia.photoshop-large-document",
         "com.aspirin.lumia.camera-raw",
     ] {
         assert!(plist.contains(content_type), "missing {content_type}");
     }
+    let exported_section = plist
+        .split("<key>UTExportedTypeDeclarations</key>")
+        .nth(1)
+        .expect("Info.plist must declare UTExportedTypeDeclarations");
+    for custom_uti in [
+        "com.aspirin.lumia.apng",
+        "com.aspirin.lumia.jpeg2000-codestream",
+        "com.aspirin.lumia.dds",
+        "com.aspirin.lumia.exr",
+        "com.aspirin.lumia.farbfeld",
+        "com.aspirin.lumia.hdr",
+        "com.aspirin.lumia.netpbm",
+        "com.aspirin.lumia.qoi",
+        "com.aspirin.lumia.photoshop-large-document",
+        "com.aspirin.lumia.camera-raw",
+    ] {
+        assert!(
+            exported_section.contains(custom_uti),
+            "UTExportedTypeDeclarations missing {custom_uti}"
+        );
+    }
+
+    let desktop =
+        std::fs::read_to_string(workspace.join("crates/lumia-app/resources/lumia.desktop"))
+            .expect("desktop entry");
+    for mime in [
+        "image/apng",
+        "image/jxl",
+        "image/jp2",
+        "image/j2k",
+        "image/vnd.adobe.photoshop",
+        "image/x-camera-raw",
+    ] {
+        assert!(
+            desktop.contains(mime),
+            "lumia.desktop MimeType missing {mime}"
+        );
+    }
+}
+
+#[test]
+fn windows_svg_thumbnail_uses_ithumbnailprovider_guid() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("lumia-app must be under workspace/crates");
+    let guid = "{E357FCCD-A995-4576-B01F-234630154E96}";
+    let wix = std::fs::read_to_string(workspace.join("crates/lumia-app/wix/main.wxs"))
+        .expect("WiX source");
+    let thumbnail_reg =
+        std::fs::read_to_string(workspace.join("crates/lumia-app/src/shell/windows/thumbnail.rs"))
+            .expect("thumbnail registration");
+    assert!(
+        wix.contains(guid),
+        "main.wxs missing IThumbnailProvider GUID"
+    );
+    assert!(
+        thumbnail_reg.contains(guid),
+        "thumbnail.rs missing IThumbnailProvider GUID"
+    );
+}
+
+#[test]
+fn release_installers_are_signed_and_dependencies_are_aligned() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("lumia-app must be under workspace/crates");
+    let release = std::fs::read_to_string(workspace.join(".github/workflows/release.yml"))
+        .expect("release workflow");
+    assert!(
+        release.contains("scripts/sign-release-artifact.mjs"),
+        "release workflow must sign installer artifacts"
+    );
+    assert!(
+        release.contains(".tar.gz.sig")
+            && release.contains(".dmg.sig")
+            && release.contains(".exe.sig"),
+        "release workflow must upload detached .sig files for installers"
+    );
+
+    let root_toml =
+        std::fs::read_to_string(workspace.join("Cargo.toml")).expect("workspace Cargo.toml");
+    let gpui_line = root_toml
+        .lines()
+        .find(|line| line.trim_start().starts_with("gpui-kit ="))
+        .expect("gpui-kit dependency line");
+    assert!(
+        gpui_line.contains("rev = "),
+        "gpui-kit git dependency must be pinned to an explicit rev"
+    );
+
+    let lock = std::fs::read_to_string(workspace.join("Cargo.lock")).expect("Cargo.lock");
+    let wgpu_count = lock.matches("\nname = \"wgpu\"\n").count();
+    assert_eq!(
+        wgpu_count, 1,
+        "Cargo.lock must resolve a single wgpu version so Window::gpu_context downcast stays valid"
+    );
+    let resvg_count = lock.matches("\nname = \"resvg\"\n").count();
+    assert_eq!(
+        resvg_count, 1,
+        "Cargo.lock must resolve a single resvg version shared by gpui-ce and lumia-svg-thumbnail"
+    );
 }
 
 fn collect_rust_files(root: &Path, files: &mut Vec<PathBuf>) {

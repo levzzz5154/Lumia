@@ -181,6 +181,24 @@
     <key>UTExportedTypeDeclarations</key>
     <array>
         <dict>
+            <key>UTTypeIdentifier</key><string>com.aspirin.lumia.apng</string>
+            <key>UTTypeConformsTo</key><array><string>public.png</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>apng</string></array>
+                <key>public.mime-type</key><string>image/apng</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.aspirin.lumia.jpeg2000-codestream</string>
+            <key>UTTypeConformsTo</key><array><string>public.image</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>j2k</string><string>j2c</string><string>jpc</string></array>
+                <key>public.mime-type</key><string>image/j2k</string>
+            </dict>
+        </dict>
+        <dict>
             <key>UTTypeIdentifier</key><string>com.aspirin.lumia.dds</string>
             <key>UTTypeConformsTo</key><array><string>public.image</string></array>
             <key>UTTypeTagSpecification</key>

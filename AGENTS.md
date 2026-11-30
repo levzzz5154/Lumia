@@ -4,148 +4,132 @@
 
 Lumia is a small, polished, high-performance, cross-platform image viewer for everyday users and professional users such as photographers, UI designers, and engineers. The product should feel fast for ordinary image browsing while still leaving room for professional preview formats and extensibility.
 
-The core app must stay small, fast, low-memory, stable, and maintainable. Startup, first image open, folder navigation, zooming, panning, rotation, and metadata display are core quality bars. Heavy decoders, AI, networking, batch processing, and model SDKs must stay outside the core process unless an explicit ADR moves a narrowly scoped capability into core.
+The core app must stay small, fast, low-memory, stable, and maintainable. Startup, first image open, folder navigation, zooming, panning, rotation, and metadata display are core quality bars. Heavy decoders, AI, batch processing, and model SDKs must stay outside the core process unless an explicit ADR moves a narrowly scoped capability into core.
 
 Product capability layers:
 
-1. Core viewer: image preview; zoom, pan, and display rotation; image information; EXIF display; folder browsing; basic sorting, filtering, and favorites; fast preview for common formats.
-2. Built-in light editing: non-destructive or copy-export operations only, including rotate, crop, mirror, resize, simple compression, simple color adjustments, and export copy.
-3. Official bundled plugins: professional and heavier default capabilities such as RAW, HDR, HEIC/HEIF, advanced/professional format preview, and simple format conversion. Users may experience these as default support, but implementation should remain behind the plugin boundary.
-4. Optional third-party or advanced plugins: AI stylization, background removal, super-resolution, repair, outpainting, denoising, batch watermarking, batch conversion, compression plugins, cloud model plugins, and local model plugins.
+1. Core viewer: image preview; zoom, pan, and display rotation; GPU/CPU display resampling (including Magic Kernel Sharp and Pixel View); side-by-side image comparison; image information and EXIF display; ComfyUI workflow & bounding-box inspection; folder browsing; fast preview for common formats.
+2. Built-in light editing: non-destructive or copy-export operations only, including rotate, crop, resize, and metadata-preserving atomic export copy.
+3. Official bundled plugins: professional and heavier default capabilities such as Photoshop (PSD/PSB), JPEG XL, and JPEG 2000 preview behind the stdio JSON-RPC plugin boundary.
+4. Optional official & third-party plugins: Camera RAW (`lumia-plugin-raw` via LibRaw native bridge), Annotation (`lumia-plugin-annotation`), and future advanced/AI plugins installed from Ed25519-signed `.lumiaplugin` packages.
 
-Current transition note: `lumia-core` currently contains HEIC/HEIF decode support. Treat this as a compatibility bridge, not a precedent for adding more heavy decoders to core. Future professional/heavy format work should move toward official bundled plugins.
+Current transition note: `lumia-core` currently contains HEIC/HEIF decode support. Treat this as a compatibility bridge, not a precedent for adding more heavy decoders to core.
 
 ## Workspace Structure
 
 ```
 crates/
-  lumia-core/src/              -- UI-independent viewer domain
+  lumia-core/src/              -- UI-independent viewer domain (leaf crate)
     lib.rs                     -- module declarations and re-exports only
-    image.rs + image/          -- facade; types, formats, loading, raster, HEIC bridge
-    navigation.rs              -- FolderNavigation scanning and traversal
-    viewer.rs                  -- ViewerSession and display-transform state
-    viewport.rs                -- ViewportState, FitMode
+    image.rs + image/          -- facade; formats, EXIF orientation, metadata, raster,
+                                  HEIC bridge, animation, edit/export, Magic Kernel Sharp,
+                                  large-image tiled/disk cache
+    comfyui/                   -- ComfyUI PNG/WebP chunk extraction, workflow parser,
+                                  Kahn topological layout, prompt & bbox extractors
+    annotation.rs              -- annotation document model & rotation
+    annotation_text.rs         -- embedded font text rasterizer (non-zero winding)
+    navigation.rs              -- FolderNavigation scanning and natural-order traversal
+    viewer.rs, viewport.rs     -- ViewerSession, FitMode, viewport math
     settings.rs, task.rs       -- settings and task models
 
-  lumia-plugin-api/src/        -- pure plugin protocol data
-  lumia-plugin-host/src/       -- process transport
-    lib.rs                     -- declarations and re-exports only
-    error.rs, process.rs       -- host errors and stdio JSON-RPC process
+  lumia-plugin-api/src/        -- pure plugin protocol & manifest types (leaf crate)
+  lumia-plugin-host/src/       -- process transport, env sanitization, permission & UI
+                                  validation, Ed25519 package/catalog security domain
+  lumia-app/src/               -- GPUI desktop application (sole integration point)
+    main.rs, bootstrap.rs      -- thin CLI/actions skeleton and GPUI window startup
+    app.rs, ui_state.rs        -- LumiaApp state composition and UI state
+    render.rs, status_bar*.rs  -- root Render, viewer surface, status bar & overlays
+    gpu_*.rs, gpu_resample.wgsl-- wgpu separable resampling, pixel view/grid, composite
+    display_resample*.rs,      -- CPU/GPU resampling orchestration & Magic Kernel Sharp
+    magic_display*.rs, resample_job.rs
+    image_loading*.rs,         -- async decode, preload, preview/tile/large-image caches
+    load_state.rs, common_decode.rs, large_image*.rs, tile_cache.rs, preview_cache*.rs
+    professional_*.rs          -- plugin-backed RAW/PSD/JXL/JP2 preview orchestration
+    comparison*.rs             -- side-by-side comparison mode & synced transforms
+    comfy_workflow*.rs         -- ComfyUI node graph, inspector & bbox overlay UI
+    editing*.rs, edit_discard.rs, crop_overlay.rs -- built-in crop/resize UI
+    annotation_*.rs, plugin_*.rs -- annotation canvas, export, plugin session/controls
+    community_*.rs, update_check*.rs -- scoped async HTTP catalog & verified updater (ADR 0008)
+    settings_*.rs, preferences.rs -- settings modal tabs and shortcut binding management
+    shell.rs + shell/          -- OS integration (file associations, Explorer thumbnail reg)
+    single_instance*.rs        -- Unix socket (0600 + peer UID) / Windows named pipe IPC
+    i18n.rs + i18n/            -- exhaustive English & Chinese translation tables
+    persistence.rs, palette.rs, widgets.rs, util.rs
 
-  lumia-app/src/               -- GPUI desktop integration
-    main.rs, bootstrap.rs      -- CLI/action skeleton and GPUI window startup
-    app.rs                     -- LumiaApp state composition and construction
-    load_state.rs              -- load generations, queued preloads, decode/cache lifecycle
-    image_loading.rs           -- decode, preload, and navigation orchestration
-    viewer_actions.rs          -- open, zoom, rotate viewer commands
-    window_actions.rs          -- fullscreen, panels, status hover behavior
-    preferences.rs             -- settings updates and shortcut bindings
-    ui_state.rs                -- pointer, window, menu, overlay, and settings-panel state
-    render.rs                  -- root Render implementation and viewer surface
-    status_bar.rs              -- status/navigation/zoom controls
-    viewer_overlays.rs         -- zoom menu, decode overlay, context menu
-    settings_ui.rs             -- settings panel shell and sidebar
-    settings_general.rs        -- language/theme settings
-    settings_shortcuts.rs      -- shortcut editor
-    image_info.rs, widgets.rs  -- image overlay and shared widget factories
-    palette.rs, i18n.rs        -- theme palette and translations
-    persistence.rs, util.rs    -- settings storage and formatting helpers
-    shell.rs + shell/          -- OS dispatch and per-platform registration
+Auxiliary Crates (standalone, zero workspace crate dependencies):
+  crates/lumia-setup/          -- Windows bootstrapper executable embedding the WiX MSI
+                                  and cleaning up legacy per-machine installs
+  crates/lumia-svg-thumbnail/  -- Windows in-process COM IThumbnailProvider DLL loaded
+                                  into explorer.exe / dllhost.exe; pins resvg/usvg 0.48
+                                  to match gpui-ce so only one copy exists in Cargo.lock
 
-plugins/
-  lumia-plugin-sample/         -- minimal stdin/stdout JSON-RPC plugin
+Plugins (each depends only on lumia-plugin-api):
+  plugins/lumia-plugin-photoshop/   -- bundled PSD/PSB preview plugin
+  plugins/lumia-plugin-jpeg-xl/     -- bundled JPEG XL preview plugin
+  plugins/lumia-plugin-jpeg2000/    -- bundled JPEG 2000 preview plugin
+  plugins/lumia-plugin-raw/         -- optional LibRaw C++ bridge preview plugin
+  plugins/lumia-plugin-annotation/  -- optional annotation tool & panel plugin
+  plugins/lumia-plugin-sample/      -- minimal reference stdio JSON-RPC plugin
 ```
+
 ## Crate Dependency Graph
 
 ```
-lumia-app ──────> lumia-core
-    │                  (无工作区依赖)
-    └──────> lumia-plugin-host ──> lumia-plugin-api
-                                            (无工作区依赖)
+lumia-app ──────> lumia-core                (leaf crate)
+    │
+    └──────> lumia-plugin-host ──> lumia-plugin-api   (leaf crate)
 
-lumia-plugin-sample ──> lumia-plugin-api
+plugins/* ──────────────────────> lumia-plugin-api
+lumia-setup                       (standalone Windows crate)
+lumia-svg-thumbnail               (standalone Windows COM cdylib)
 ```
 
-- 无循环依赖
-- `lumia-core` 和 `lumia-plugin-api` 是叶子 crate
-- `lumia-app` 是唯一的整合点
+- No cyclic dependencies.
+- `lumia-core` and `lumia-plugin-api` are leaf crates.
+- `lumia-app` is the sole integration point.
 
 ## Architecture Rules
 
-- Use Rust and GPUI for the desktop application.
-- Keep UI code in `crates/lumia-app` thin; put reusable viewer state and task models in `crates/lumia-core`.
+- Use Rust and GPUI (`gpui-ce/gpui-component` pinned by commit `rev`, see [ADR 0008](docs/adr/0008-networking-and-gpui-ce-in-lumia-app.md)) for the desktop application.
+- Keep UI code in `crates/lumia-app` thin; put reusable viewer state, format classification, image codecs, and ComfyUI domain logic in `crates/lumia-core`, and plugin transport/package verification in `crates/lumia-plugin-host`.
 - Keep the core viewer path optimized for startup time, open latency, memory use, and crash isolation.
-- Do not add heavy decoder, AI, networking, batch-processing, or model SDK dependencies to `lumia-app`.
-- Do not add new heavy/professional format decoders to `lumia-core`; route them through official bundled plugins unless an ADR explicitly approves a core exception.
-- Keep built-in editing constrained to lightweight copy-export operations. Complex edits, batch edits, and AI edits belong in plugins.
+- Networking in `lumia-app` is permitted only for the explicitly scoped async features in ADR 0008 (verified self-update, opt-in startup community catalog, user-initiated Open URL), with mandatory timeouts, byte limits, and fail-closed verification. Do not add heavy decoders, AI, batch-processing, or model SDKs to `lumia-app`.
+- Do not add new heavy/professional format decoders to `lumia-core`; route them through official plugins unless an ADR explicitly approves a core exception.
 - All plugin-facing request and response shapes must live in `crates/lumia-plugin-api`.
-- Process plugins communicate with the host over newline-delimited stdio JSON-RPC.
+- Process plugins communicate with the host over newline-delimited stdio JSON-RPC with bounded line lengths, sanitized child environments, and timeouts.
 - Image payloads must be passed by path plus metadata, not base64 or JSON-inline pixel buffers.
-- Plugin permissions must be declared in the manifest and enforced by the host before real filesystem or network access is implemented.
 - Official bundled plugins must use the same manifest, permission, and JSON-RPC protocol as third-party plugins.
 
 ## Module Organization Rules
 
-- Each module file must have a single clear responsibility. Do NOT put unrelated code into the same file.
-- Production Rust modules must stay at or below 500 lines. Treat 500 lines as a review threshold and split by responsibility before adding substantial behavior.
+- Each module file must have a single clear responsibility.
+- Production Rust modules (`crates/*/src/**/*.rs` and `plugins/*/src/**/*.rs`) MUST stay at or below 500 lines (mechanically enforced by `crates/lumia-app/tests/architecture.rs`).
 - `lib.rs` files in library crates must contain ONLY `mod` declarations and `pub use` re-exports — no business logic.
-- `main.rs` in the binary crate should be a thin skeleton: `mod` declarations, constants, `actions!` macro, and `main()` — no business logic.
-- UI widget helpers (button factories, etc.) go in `widgets.rs`, NOT inline in render methods.
-- Render methods for different UI areas (toolbar, viewer, settings panel, image info) go in separate files.
-- i18n strings live in `i18n.rs`; add new `TextKey` variants and `tr()` match arms there.
-- Settings persistence logic lives in `persistence.rs`.
-- Theme/color palette logic lives in `palette.rs`.
-- Utility/formatting functions live in `util.rs`.
-- When adding a new settings group: add the variant to `SettingsGroup` in `lumia-core/settings.rs`, add navigation in `settings_ui.rs`, and put the content renderer in its own `settings_*.rs` module.
-- When adding a new plugin capability: add the variant in `lumia-plugin-api/manifest.rs`, add params/result types in `lumia-plugin-api/messages.rs`.
+- `main.rs` in `lumia-app` must remain a thin skeleton: `mod` declarations, `actions!` macro, and `main()` — no business logic.
+- UI widget helpers belong in `widgets.rs`; theme/layout constants belong in `palette.rs`; i18n strings belong in `i18n.rs` + `i18n/text_{en,zh}.rs`; settings persistence belongs in `persistence.rs`.
 
 ## GPUI Guidance
 
-- Prefer stable GPUI element IDs and avoid expensive allocations in `Render::render`.
-- The GPUI ecosystem is sourced through the single `gpui-kit` crate (crates.io; the repo was renamed from `gpui-component`). `gpui_kit::*` is GPUI, and the layers are `gpui_kit::base`, `gpui_kit::component`, `gpui_kit::assets`, and `gpui_kit::platform`. For framework behavior, prefer the locked dependency source and local tutorial over external docs when they differ. Any dependency policy change or major upgrade must include an ADR with the reason, API impact, and verification result; write it under `docs/adr/` (that directory is gitignored, e.g. `docs/adr/0001-migrate-to-gpui-kit.md`).
-- The `actions!` macro must stay in `main.rs` (crate root). Action types are referenced from other modules via `crate::OpenFile` etc. `main.rs` also declares `extern crate gpui_kit as gpui;` so the `Action` derive/attribute macros, which expand to `gpui::…` paths, resolve through the kit.
-- GPUI trait imports ( `InteractiveElement`, `ParentElement`, `StatefulInteractiveElement`, `StyledImage`, etc.) must be explicitly listed in each module that uses them — they do not carry over from other modules.
-
-## UI Component Library
-
-- Lumia uses `gpui-kit` for `crates/lumia-app`; the styled component library lives at `gpui_kit::component`. Besides reading existing Lumia code, you may also reference the upstream documentation and examples at `https://github.com/longbridge/gpui-kit` (formerly `gpui-component`).
-- Depend on GPUI only through `gpui-kit`; do NOT re-add the Zed git dependencies (`gpui`, `gpui_platform`) or any second `gpui` source. GPUI ships as the weekly crates.io snapshot family `gpui-pre*`, and `gpui-kit` pins the matching snapshot exactly. Mixing sources produces two incompatible `gpui` crates.
-- The only exceptions are `http_client` and `reqwest_client`, which map to `gpui-pre-http-client` / `gpui-pre-reqwest-client` in `Cargo.toml` with exact `=0.3.7` pins that must always match the snapshot `gpui-kit` resolves to. Pin the resolved versions through the committed `Cargo.lock`, and bump `gpui-kit` and both `gpui-pre` client crates together.
-- Keep `rust-toolchain.toml` aligned with the Rust version required by the locked GPUI snapshot. Recent GPUI revisions use Rust APIs such as `slice_as_array` and `cold_path`, so older local stable toolchains may fail even when the dependency source is correct.
-- Initialize in `bootstrap.rs` with `gpui_kit::init(cx)` before creating application UI, and open windows with `gpui_kit::open_window(options, cx, ...)`. That helper mounts the framework `Root` and its dialog/sheet/notification layers; do not build a `Root` by hand or call the removed `Root::render_*_layer` APIs.
-- Prefer `gpui_kit::component` widgets for common controls such as buttons. Button helpers belong in `widgets.rs` and should return `AnyElement` when shared across render modules.
-- When bridging `gpui_kit::component::button::Button::on_click` into `LumiaApp`, use the callback-provided `&mut Window` directly and update app state through the stored `WeakEntity`; avoid `update_in` unless the code specifically requires GPUI to resolve the entity window.
-- Raw GPUI `div()`-based controls are still acceptable for viewer-specific interactions, context menu rows, drag regions, or cases where `gpui_kit::component` does not expose the needed mouse/keyboard semantics.
-- Keep component styling aligned with `Palette`; do not hard-code colors in component wrappers unless the palette cannot express the state.
+- Prefer stable GPUI element IDs and avoid expensive allocations or side effects in `Render::render`.
+- GPUI is sourced through the single pinned `gpui-kit` (`gpui_ce_kit`) dependency in workspace `Cargo.toml` (see ADR 0008). Do NOT mix a second GPUI source.
+- Keep `wgpu` in `crates/lumia-app/Cargo.toml` aligned with `gpui_ce_wgpu` and `resvg`/`usvg` in `crates/lumia-svg-thumbnail/Cargo.toml` aligned with `gpui_ce_kit` (both enforced by `architecture.rs`).
+- Keep `rust-toolchain.toml` aligned with the Rust version required by the locked GPUI revision and CI workflows.
+- Initialize in `bootstrap.rs` with `gpui_kit::init(cx)` before creating UI, and open windows with `gpui_kit::open_window(...)`.
+- Any dependency policy change or major architectural exception must include a committed ADR under `docs/adr/`.
 
 ## Verification
 
 Run these before handing off code:
 
-```powershell
+```bash
 cargo fmt --check
-cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-```
-
-For UI changes, also run:
-
-```powershell
-cargo run -p lumia-app
-```
-
-For release builds:
-
-```powershell
-cargo build --release -p lumia-app
+cargo audit
 ```
 
 ## Git
 
-- Keep commits focused.
-- Use the Angular/Conventional Commits format for all future commit messages: `<type>(<scope>): <subject>`.
-- Allowed commit types are `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, and `revert`.
-- Use an imperative, lower-case subject without a trailing period, for example `feat(plugin): add stdio handshake`.
-- Use `!` before the colon for breaking changes, and include a `BREAKING CHANGE:` footer when needed.
+- Keep commits focused and use Conventional Commits: `<type>(<scope>): <subject>`.
 - Do not commit generated build artifacts.
 - Do not rewrite or discard user changes unless explicitly asked.

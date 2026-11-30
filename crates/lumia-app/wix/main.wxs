@@ -108,6 +108,8 @@
                                  remove them again on uninstall so Explorer is not left
                                  pointing at a deleted server. -->
                             <RemoveRegistryKey Root="HKCU" Key="Software\Classes\CLSID\{0F6F22C8-3077-4B32-A61C-7738E61F242B}" Action="removeOnUninstall" />
+                            <RemoveRegistryKey Root="HKCU" Key="Software\Classes\.svg\shellex\{E357FCCD-A995-4576-B01F-234630154E96}" Action="removeOnUninstall" />
+                            <RemoveRegistryKey Root="HKCU" Key="Software\Classes\.svgz\shellex\{E357FCCD-A995-4576-B01F-234630154E96}" Action="removeOnUninstall" />
                             <RemoveRegistryKey Root="HKCU" Key="Software\Classes\.svg\shellex\ThumbnailHandler" Action="removeOnUninstall" />
                             <RemoveRegistryKey Root="HKCU" Key="Software\Classes\.svgz\shellex\ThumbnailHandler" Action="removeOnUninstall" />
                         </Component>

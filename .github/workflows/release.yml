@@ -5,20 +5,24 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   create-release:
     name: Create Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extract release notes for ${{ github.ref_name }}
+      - name: Extract release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           mkdir -p target/release-notes
           bash scripts/extract-release-notes.sh \
-            "${{ github.ref_name }}" \
+            "$RELEASE_TAG" \
             Changelog.md \
             > target/release-notes/body.md
 
@@ -30,14 +34,16 @@ jobs:
   windows-release:
     name: Windows installer
     needs: create-release
+    permissions:
+      contents: write
     # Keep the preinstalled RAW dependencies stable while CMake selects the installed VS toolchain.
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.97.1
 
       - name: Install cargo-wix
-        run: cargo install cargo-wix --version 0.3.9
+        run: cargo install cargo-wix --version 0.3.9 --locked
 
       - name: Install WiX Toolset v3
         run: choco install wixtoolset -y --no-progress
@@ -89,6 +95,14 @@ jobs:
           }
           Compress-Archive -Path "$root/*" -DestinationPath target/lumia-portable-windows-x64.zip
 
+      - name: Sign Windows release installers
+        shell: pwsh
+        env:
+          LUMIA_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.LUMIA_PLUGIN_SIGNING_KEY_PEM }}
+        run: |
+          $setupFiles = Get-ChildItem target/wix/Lumia-Setup-*-x64.exe | Select-Object -ExpandProperty FullName
+          node scripts/sign-release-artifact.mjs @setupFiles target/lumia-portable-windows-x64.zip
+
       - name: Package optional Annotation plugin
         shell: pwsh
         env:
@@ -113,20 +127,24 @@ jobs:
         shell: pwsh
         env:
           LUMIA_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.LUMIA_PLUGIN_SIGNING_KEY_PEM }}
-        run: ./scripts/package-raw-plugin.ps1 -BridgeLibrary "${{ steps.raw-native.outputs.bridge }}" -LibRawLibrary "${{ steps.raw-native.outputs.libraw }}" -LibRawLicenseDirectory "${{ steps.raw-native.outputs.licenses }}"
+          RAW_BRIDGE: ${{ steps.raw-native.outputs.bridge }}
+          RAW_LIBRAW: ${{ steps.raw-native.outputs.libraw }}
+          RAW_LICENSES: ${{ steps.raw-native.outputs.licenses }}
+        run: ./scripts/package-raw-plugin.ps1 -BridgeLibrary "$env:RAW_BRIDGE" -LibRawLibrary "$env:RAW_LIBRAW" -LibRawLicenseDirectory "$env:RAW_LICENSES"
       - name: Verify RAW package with Lumia
         shell: pwsh
         run: ./scripts/verify-plugin-package.ps1 -Package target/Lumia-RAW-windows-x64.lumiaplugin
-
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             target/wix/Lumia-Setup-*-x64.exe
+            target/wix/Lumia-Setup-*-x64.exe.sig
             target/wix/Lumia-*-x64-en-US.msi
             target/wix/Lumia-*-x64-zh-CN.msi
             target/lumia-portable-windows-x64.zip
+            target/lumia-portable-windows-x64.zip.sig
             target/Lumia-Annotation-*.lumiaplugin
             target/Lumia-RAW-*.lumiaplugin
           fail_on_unmatched_files: true
@@ -134,6 +152,8 @@ jobs:
   macos-release:
     name: macOS ${{ matrix.arch }} .dmg
     needs: create-release
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -145,7 +165,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.97.1
       - name: Build .app bundle and .dmg
         run: ./scripts/build-macos-installer.sh
       - name: Verify bundle and plugin
@@ -161,12 +181,20 @@ jobs:
           test -x "$JPEG2000_PLUGIN_DIR/lumia-plugin-jpeg2000"
           test -f "$JPEG2000_PLUGIN_DIR/lumia.plugin.json"
           test -f target/Lumia.app/Contents/Resources/App.icns
+      - name: Sign macOS release installer
+        env:
+          LUMIA_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.LUMIA_PLUGIN_SIGNING_KEY_PEM }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: node scripts/sign-release-artifact.mjs "target/Lumia-macos-${TARGET_ARCH}.dmg"
       - name: Package optional Annotation plugin
         env:
           LUMIA_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.LUMIA_PLUGIN_SIGNING_KEY_PEM }}
-        run: ./scripts/package-annotation-plugin.sh macos "${{ matrix.arch }}"
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: ./scripts/package-annotation-plugin.sh macos "$TARGET_ARCH"
       - name: Verify Annotation package with Lumia
-        run: target/release/lumia-app --verify-plugin-package "target/Lumia-Annotation-macos-${{ matrix.arch }}.lumiaplugin"
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: target/release/lumia-app --verify-plugin-package "target/Lumia-Annotation-macos-${TARGET_ARCH}.lumiaplugin"
       - name: Build pinned LibRaw and RAW bridge
         id: raw-native
         run: brew install jpeg-turbo && ./scripts/build-raw-native.sh
@@ -180,14 +208,21 @@ jobs:
       - name: Package optional RAW plugin
         env:
           LUMIA_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.LUMIA_PLUGIN_SIGNING_KEY_PEM }}
-        run: ./scripts/package-raw-plugin.sh macos "${{ matrix.arch }}" "${{ steps.raw-native.outputs.bridge }}" "${{ steps.raw-native.outputs.libraw }}" "${{ steps.raw-native.outputs.licenses }}"
+          TARGET_ARCH: ${{ matrix.arch }}
+          RAW_BRIDGE: ${{ steps.raw-native.outputs.bridge }}
+          RAW_LIBRAW: ${{ steps.raw-native.outputs.libraw }}
+          RAW_LICENSES: ${{ steps.raw-native.outputs.licenses }}
+        run: ./scripts/package-raw-plugin.sh macos "$TARGET_ARCH" "$RAW_BRIDGE" "$RAW_LIBRAW" "$RAW_LICENSES"
       - name: Verify RAW package with Lumia
-        run: target/release/lumia-app --verify-plugin-package "target/Lumia-RAW-macos-${{ matrix.arch }}.lumiaplugin"
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: target/release/lumia-app --verify-plugin-package "target/Lumia-RAW-macos-${TARGET_ARCH}.lumiaplugin"
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             target/Lumia-macos-${{ matrix.arch }}.dmg
+            target/Lumia-macos-${{ matrix.arch }}.dmg.sig
             target/Lumia-Annotation-*.lumiaplugin
             target/Lumia-RAW-*.lumiaplugin
           fail_on_unmatched_files: true
@@ -195,10 +230,12 @@ jobs:
   linux-release:
     name: Linux tarball
     needs: create-release
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.97.1
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -262,6 +299,10 @@ jobs:
             grep -q "./plugins/lumia-plugin-jpeg2000/lumia.plugin.json"
           tar -tzf target/lumia-linux-x64.tar.gz |
             grep -q "./lumia-mime.xml"
+      - name: Sign Linux release archive
+        env:
+          LUMIA_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.LUMIA_PLUGIN_SIGNING_KEY_PEM }}
+        run: node scripts/sign-release-artifact.mjs target/lumia-linux-x64.tar.gz
       - name: Package optional Annotation plugin
         env:
           LUMIA_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.LUMIA_PLUGIN_SIGNING_KEY_PEM }}
@@ -281,7 +322,10 @@ jobs:
       - name: Package optional RAW plugin
         env:
           LUMIA_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.LUMIA_PLUGIN_SIGNING_KEY_PEM }}
-        run: ./scripts/package-raw-plugin.sh linux x64 "${{ steps.raw-native.outputs.bridge }}" "${{ steps.raw-native.outputs.libraw }}" "${{ steps.raw-native.outputs.licenses }}"
+          RAW_BRIDGE: ${{ steps.raw-native.outputs.bridge }}
+          RAW_LIBRAW: ${{ steps.raw-native.outputs.libraw }}
+          RAW_LICENSES: ${{ steps.raw-native.outputs.licenses }}
+        run: ./scripts/package-raw-plugin.sh linux x64 "$RAW_BRIDGE" "$RAW_LIBRAW" "$RAW_LICENSES"
       - name: Verify RAW package with Lumia
         run: target/release/lumia-app --verify-plugin-package target/Lumia-RAW-linux-x64.lumiaplugin
       - name: Upload to GitHub Release
@@ -289,6 +333,7 @@ jobs:
         with:
           files: |
             target/lumia-linux-x64.tar.gz
+            target/lumia-linux-x64.tar.gz.sig
             target/Lumia-Annotation-*.lumiaplugin
             target/Lumia-RAW-*.lumiaplugin
           fail_on_unmatched_files: true
@@ -297,7 +342,7 @@ jobs:
     name: Update community plugin index
     # Recomputes plugins.json from the uploaded release assets, so it must run
     # after every platform job has published its signed packages. Best-effort:
-    # a missing/invalid LUMA_INDEX_ACCESS_TOKEN warns without failing the
+    # a missing/invalid LUMIA_INDEX_ACCESS_TOKEN warns without failing the
     # release (assets are still on the Release); backfill is a rerun of this job.
     needs: [windows-release, macos-release, linux-release]
     runs-on: ubuntu-latest
@@ -310,8 +355,9 @@ jobs:
           node-version: 20
       - name: Update community plugin index
         env:
-          GH_TOKEN: ${{ secrets.LUMA_INDEX_ACCESS_TOKEN }}
-          LUMA_PLUGIN_TAG: "${{ github.ref_name }}"
+          GH_TOKEN: ${{ secrets.LUMIA_INDEX_ACCESS_TOKEN || secrets.LUMA_INDEX_ACCESS_TOKEN }}
+          LUMIA_PLUGIN_TAG: ${{ github.ref_name }}
+          LUMA_PLUGIN_TAG: ${{ github.ref_name }}
         run: |
           node scripts/update-community-index.mjs \
             || { echo "::warning::community index sync skipped; release assets remain on the release"; }
