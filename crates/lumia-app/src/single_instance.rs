@@ -193,4 +193,157 @@ mod tests {
 
         assert!(acquire_named(&name, Some(&path)).unwrap().is_none());
     }
+
+    #[cfg(not(target_os = "windows"))]
+    fn acquire_at(
+        socket_path: &Path,
+        initial_path: Option<&Path>,
+    ) -> anyhow::Result<Option<PrimaryInstance>> {
+        let request = initial_path
+            .map(Path::to_path_buf)
+            .map(InstanceRequest::OpenFile)
+            .unwrap_or(InstanceRequest::Activate);
+        let (sender, receiver) = async_channel::unbounded();
+        platform::acquire_at(socket_path, &request, sender).map(|guard| {
+            guard.map(|guard| PrimaryInstance {
+                receiver,
+                _guard: guard,
+            })
+        })
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn unix_socket_enforces_private_permissions_and_forwards_requests() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let ipc_dir = temp.path().join("ipc");
+        let socket_path = ipc_dir.join("instance.sock");
+
+        let primary = acquire_at(&socket_path, None)
+            .unwrap()
+            .expect("first caller owns primary instance");
+
+        let dir_mode = std::fs::symlink_metadata(&ipc_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = std::fs::symlink_metadata(&socket_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(sock_mode, 0o600);
+
+        let forwarded_path = PathBuf::from("/tmp/sample photo.png");
+        assert!(acquire_at(&socket_path, Some(&forwarded_path))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            primary.receiver.recv_blocking().unwrap(),
+            InstanceRequest::OpenFile(forwarded_path)
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn unix_socket_recovers_from_stale_socket_file() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let ipc_dir = temp.path().join("ipc");
+        std::fs::create_dir(&ipc_dir).unwrap();
+        let socket_path = ipc_dir.join("instance.sock");
+
+        // Create and drop a listener without unlinking to simulate a crashed process.
+        let stale = UnixListener::bind(&socket_path).unwrap();
+        drop(stale);
+        assert!(socket_path.exists());
+
+        let primary = acquire_at(&socket_path, None)
+            .unwrap()
+            .expect("stale socket should be cleaned up and rebound");
+        assert!(acquire_at(&socket_path, None).unwrap().is_none());
+        assert_eq!(
+            primary.receiver.recv_blocking().unwrap(),
+            InstanceRequest::Activate
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn unix_socket_rejects_symlink_directory_and_symlink_socket() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let real_dir = temp.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let link_dir = temp.path().join("link_dir");
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let err = acquire_at(&link_dir.join("instance.sock"), None)
+            .err()
+            .expect("symlink parent dir must be rejected");
+        assert!(err.to_string().contains("symlink"));
+
+        let target = real_dir.join("target");
+        std::fs::write(&target, b"not a socket").unwrap();
+        let link_sock = real_dir.join("instance.sock");
+        symlink(&target, &link_sock).unwrap();
+
+        let err = acquire_at(&link_sock, None)
+            .err()
+            .expect("symlink socket path must be rejected");
+        assert!(err.to_string().contains("symlink"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn unix_listener_recovers_after_stalling_peer_timeout() {
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let socket_path = temp.path().join("ipc").join("instance.sock");
+        let primary = acquire_at(&socket_path, None)
+            .unwrap()
+            .expect("primary owns socket");
+
+        // Hold an idle connection without sending any bytes.
+        let mut stalling_client = UnixStream::connect(&socket_path).unwrap();
+        stalling_client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let forwarded_path = PathBuf::from("/tmp/after-stall.png");
+        assert!(acquire_at(&socket_path, Some(&forwarded_path))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            primary.receiver.recv_blocking().unwrap(),
+            InstanceRequest::OpenFile(forwarded_path)
+        );
+
+        // Server read timeout (2s) must close the stalling connection cleanly.
+        let started = Instant::now();
+        let mut probe = [0_u8; 1];
+        assert_eq!(stalling_client.read(&mut probe).unwrap(), 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stalling peer was not timed out by server"
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn default_unix_socket_path_uses_instance_sock_filename() {
+        let path = platform::default_socket_path();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("instance.sock")
+        );
+    }
 }

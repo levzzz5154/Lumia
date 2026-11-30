@@ -130,7 +130,7 @@ impl LumiaApp {
                 .filter(|&total| total > 0)
                 .map(|total| *downloaded_bytes as f32 / total as f32)
                 .unwrap_or(0.0);
-            let fill_width = (progress * 280.0).max(2.0).min(280.0);
+            let fill_width = (progress * 280.0).clamp(2.0, 280.0);
             Some(
                 div()
                     .w(px(280.0))

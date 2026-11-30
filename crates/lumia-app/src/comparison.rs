@@ -1,16 +1,16 @@
 use std::path::PathBuf;
 
-use gpui_kit::{
-    div, img, px, rgb, AnyElement, Bounds, Context, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Pixels, Styled, StyledImage, Window,
-};
-use lumia_core::{rotate_bgra8, FitMode, FolderNavigation, ViewportState};
+use gpui_kit::{App, Bounds, Context, Pixels, Window};
+use lumia_core::{rotate_bgra8, DecodeCancellation, FitMode, FolderNavigation, ViewportState};
 
 use crate::app::LumiaApp;
 use crate::display_resample::{pane_fit_scale, ResampleKey};
 use crate::load_state::PreparedImage;
-use crate::palette::Palette;
-use crate::util::status_message;
+
+#[path = "comparison_render.rs"]
+mod render;
+
+pub(crate) const ASYNC_ROTATE_PIXEL_THRESHOLD: u64 = 2_000_000;
 
 pub(crate) struct ComparisonState {
     pub(crate) path: PathBuf,
@@ -25,6 +25,10 @@ pub(crate) struct ComparisonState {
     pub(crate) individual_target: Option<bool>,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
+    /// Monotonic counter rejecting stale right-pane decode/rotation completions.
+    pub(crate) generation: u64,
+    /// Cancellation token for the in-flight right-pane decode, if any.
+    pub(crate) cancellation: Option<DecodeCancellation>,
     /// Siblings of `path` in its own folder, so the right pane steps through
     /// its directory independently of the left pane's.
     pub(crate) navigation: FolderNavigation,
@@ -39,7 +43,7 @@ pub(crate) struct ComparisonState {
     pub(crate) left_pane_bounds: Option<Bounds<Pixels>>,
     pub(crate) right_pane_bounds: Option<Bounds<Pixels>>,
     /// Screen-space bounds of each pane's image frame, including the pan
-    /// offset. Anchoring derives the effective scale from these real pixels.
+    /// offset.
     pub(crate) left_image_bounds: Option<Bounds<Pixels>>,
     pub(crate) right_image_bounds: Option<Bounds<Pixels>>,
     pub(crate) left_resample: crate::display_resample::ResamplePreview,
@@ -57,6 +61,8 @@ impl ComparisonState {
             individual_target: None,
             loading: true,
             error: None,
+            generation: 0,
+            cancellation: None,
             navigation: FolderNavigation::default(),
             file_size: None,
             pending_fit_reset: false,
@@ -69,20 +75,32 @@ impl ComparisonState {
         }
     }
 
-    /// Point the pane at a new file. The previous bitmap deliberately stays in
-    /// `image` so the pane keeps showing it until the replacement decodes,
-    /// which is what stops navigation from flashing an empty frame.
-    ///
-    /// Rotation resets like the left pane's: a new document starts upright,
-    /// and the previous image is then drawn unrotated while it waits.
-    pub(crate) fn begin_load(&mut self, path: PathBuf) {
+    /// Cancel any running right-pane decode and advance the generation counter.
+    pub(crate) fn cancel_in_flight(&mut self) {
+        if let Some(cancel) = self.cancellation.take() {
+            cancel.cancel();
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Point the pane at a new file, cancelling any earlier decode. The
+    /// previous bitmap stays in `image` until the replacement decodes so
+    /// navigation does not flash an empty frame.
+    pub(crate) fn begin_load(
+        &mut self,
+        path: PathBuf,
+    ) -> (u64, DecodeCancellation, Option<PreparedImage>) {
+        self.cancel_in_flight();
+        let cancellation = DecodeCancellation::default();
+        self.cancellation = Some(cancellation.clone());
         self.path = path;
         self.loading = true;
         self.error = None;
         self.file_size = None;
         self.rotation_quarter_turns = 0;
-        self.rotated_image = None;
+        let retired_rotated = self.rotated_image.take();
         self.pending_fit_reset = true;
+        (self.generation, cancellation, retired_rotated)
     }
 
     /// Consume a deferred fit reset. Taking rather than reading makes this a
@@ -91,11 +109,39 @@ impl ComparisonState {
         std::mem::take(&mut self.pending_fit_reset)
     }
 
-    /// Drop both bitmaps. Used when a decode fails so a stale image from the
-    /// previous file is never left on screen under an error state.
-    pub(crate) fn clear_image(&mut self) {
-        self.image = None;
-        self.rotated_image = None;
+    /// Drop both bitmaps and release their GPUI sprite-atlas textures.
+    pub(crate) fn clear_image_and_drop(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        if let Some(image) = self.image.take() {
+            cx.drop_image(image.render_image(), window.as_deref_mut());
+        }
+        if let Some(rotated) = self.rotated_image.take() {
+            cx.drop_image(rotated.render_image(), window);
+        }
+    }
+
+    /// Replace the right-pane canonical bitmap and release the previous texture.
+    pub(crate) fn replace_image_and_drop(
+        &mut self,
+        image: PreparedImage,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        if let Some(previous) = self.image.replace(image) {
+            cx.drop_image(previous.render_image(), window);
+        }
+    }
+
+    /// Replace the cached rotated bitmap and release the previous texture.
+    pub(crate) fn set_rotated_image_and_drop(
+        &mut self,
+        image: Option<PreparedImage>,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        if let Some(previous) = self.rotated_image.take() {
+            cx.drop_image(previous.render_image(), window);
+        }
+        self.rotated_image = image;
     }
 
     /// Image the right pane should draw: the rotated copy while a rotation is
@@ -110,24 +156,47 @@ impl ComparisonState {
         }
     }
 
-    /// Rebuild `rotated_image` from `image`. Call after storing a new decode
-    /// and after every rotation change.
-    pub(crate) fn rebuild_rotated_image(&mut self) {
-        self.rotated_image = None;
-        if self.rotation_quarter_turns.is_multiple_of(4) {
-            return;
+    /// Rebuild `rotated_image` from `image`. Large bitmaps return
+    /// `Some((source, turns, generation))` so the caller can offload
+    /// `rotate_bgra8` to a background thread.
+    pub(crate) fn rebuild_rotated_image(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) -> Option<(PreparedImage, u8, u64)> {
+        self.set_rotated_image_and_drop(None, window, cx);
+        let turns = self.rotation_quarter_turns % 4;
+        if turns == 0 {
+            return None;
         }
-        let Some(image) = self.image.as_ref() else {
-            return;
-        };
+        let image = self.image.as_ref()?;
         let (width, height) = image.dimensions();
+        if u64::from(width).saturating_mul(u64::from(height)) > ASYNC_ROTATE_PIXEL_THRESHOLD {
+            return Some((image.clone(), turns, self.generation));
+        }
         self.rotated_image = image
             .pixels_bgra8()
-            .and_then(|pixels| {
-                rotate_bgra8(pixels, width, height, self.rotation_quarter_turns).ok()
-            })
+            .and_then(|pixels| rotate_bgra8(pixels, width, height, turns).ok())
             .map(PreparedImage::from_decoded);
+        None
     }
+}
+
+/// Release all GPUI sprite-atlas textures and cancel in-flight CPU jobs owned
+/// by an exiting or replaced comparison session.
+pub(crate) fn retire_comparison_state(
+    mut state: ComparisonState,
+    mut window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    state.cancel_in_flight();
+    state
+        .left_resample
+        .invalidate_and_drop(window.as_deref_mut(), cx);
+    state
+        .right_resample
+        .invalidate_and_drop(window.as_deref_mut(), cx);
+    state.clear_image_and_drop(window, cx);
 }
 
 /// Next target after a pane chip is clicked: clicking the pane that is
@@ -179,6 +248,7 @@ fn pane_resample_key(
     dimensions: (u32, u32),
     path: &std::path::Path,
     filter: lumia_core::ResampleFilter,
+    rotation_quarter_turns: u8,
     viewport: &ViewportState,
     pane_bounds: Option<Bounds<Pixels>>,
 ) -> Option<ResampleKey> {
@@ -190,6 +260,7 @@ fn pane_resample_key(
         height: height.round().max(1.0) as u32,
         region: None,
         source_dimensions: None,
+        rotation_quarter_turns: rotation_quarter_turns % 4,
         pixels: None,
     })
 }
@@ -233,6 +304,15 @@ impl LumiaApp {
         cx.notify();
     }
 
+    /// Viewport currently targeted by zoom and fit controls: the right pane
+    /// when individually targeted in comparison mode, otherwise the main viewer.
+    pub(crate) fn active_target_viewport(&self) -> &ViewportState {
+        match self.comparison.as_ref() {
+            Some(state) if state.individual_target == Some(true) => &state.viewport,
+            _ => self.viewer.viewport(),
+        }
+    }
+
     /// Effective scale of the viewport comparison input currently targets;
     /// drives the status-bar zoom readout.
     pub(crate) fn comparison_zoom_fraction(&self) -> Option<f32> {
@@ -256,227 +336,5 @@ impl LumiaApp {
             }
             _ => Some(viewport.zoom),
         }
-    }
-
-    pub(crate) fn render_comparison(&self, window: &Window, palette: Palette) -> AnyElement {
-        let Some(state) = self.comparison.as_ref() else {
-            return div().into_any_element();
-        };
-        let left = self
-            .loads
-            .display_image(self.viewer.rotation_quarter_turns());
-        let right = state.display_image();
-        let left_viewport = self.viewer.viewport();
-        let right_viewport = &state.viewport;
-        let filter = self.settings.resample_filter;
-
-        let left_override = left
-            .as_ref()
-            .zip(self.image_path())
-            .and_then(|(base, path)| {
-                pane_resample_key(
-                    self.viewer
-                        .display_dimensions()
-                        .unwrap_or_else(|| base.dimensions()),
-                    path,
-                    filter,
-                    left_viewport,
-                    state.left_pane_bounds,
-                )
-            })
-            .and_then(|key| state.left_resample.ready(&key));
-        let right_override = right
-            .and_then(|base| {
-                pane_resample_key(
-                    base.dimensions(),
-                    &state.path,
-                    filter,
-                    right_viewport,
-                    state.right_pane_bounds,
-                )
-            })
-            .and_then(|key| state.right_resample.ready(&key));
-
-        let window_size = window.viewport_size();
-        let fallback_pane_size = gpui_kit::size(
-            px(f32::from(window_size.width) / 2.0),
-            px(f32::from(window_size.height)),
-        );
-        let left_pane_size = state
-            .left_pane_bounds
-            .map_or(fallback_pane_size, |b| b.size);
-        let right_pane_size = state
-            .right_pane_bounds
-            .map_or(fallback_pane_size, |b| b.size);
-
-        let pane = |id: &'static str,
-                    image: Option<PreparedImage>,
-                    source_dims: (u32, u32),
-                    viewport: &ViewportState,
-                    pane_size: gpui_kit::Size<Pixels>,
-                    active: bool,
-                    capture: Option<(gpui_kit::WeakEntity<LumiaApp>, bool)>,
-                    empty_message: Option<&str>,
-                    tiled: Option<AnyElement>| {
-            let mut pane_div = div()
-                .flex_1()
-                .h_full()
-                .relative()
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .justify_center();
-            if let Some((handle, is_right)) = capture {
-                pane_div = pane_div.on_children_prepainted(move |bounds, _, cx| {
-                    if let Some(bounds) = bounds.first() {
-                        let _ = handle.update(cx, |this, _| {
-                            if let Some(state) = this.comparison.as_mut() {
-                                let slot = if is_right {
-                                    &mut state.right_image_bounds
-                                } else {
-                                    &mut state.left_image_bounds
-                                };
-                                *slot = Some(*bounds);
-                            }
-                        });
-                    }
-                });
-            }
-            let mut pane_div = pane_div.id(id);
-            // Frame geometry always derives from the canonical source
-            // dimensions so swapping in a resampled bitmap of a different
-            // pixel size never shifts or rescales the layout.
-            let scale = if viewport.fit_mode == lumia_core::FitMode::FitToWindow {
-                pane_fit_scale(pane_size, source_dims)
-            } else {
-                viewport.zoom
-            };
-            if let Some(image) = image {
-                pane_div = pane_div.child(
-                    div()
-                        .relative()
-                        .flex_shrink_0()
-                        .left(px(viewport.pan_x))
-                        .top(px(viewport.pan_y))
-                        .w(px(source_dims.0 as f32 * scale))
-                        .h(px(source_dims.1 as f32 * scale))
-                        .child(tiled.unwrap_or_else(|| {
-                            img(image.render_image())
-                                .size_full()
-                                .object_fit(ObjectFit::Contain)
-                                .into_any_element()
-                        })),
-                );
-            } else {
-                pane_div = pane_div.child(status_message(
-                    id,
-                    empty_message.unwrap_or("Loading image..."),
-                    palette.muted_text,
-                ));
-            }
-            if active {
-                pane_div = pane_div.border_2().border_color(rgb(palette.accent));
-            }
-            pane_div.into_any_element()
-        };
-
-        let left_source_dims = self.viewer.display_dimensions();
-        let right_source_dims = right.map(PreparedImage::dimensions);
-        let right = state.display_image().cloned();
-        let left_override = left_override.or_else(|| {
-            self.image_path()
-                .and_then(|path| state.left_resample.latest_for(path))
-        });
-        let left_tiled = if self
-            .gpu_display
-            .comparison_includes(crate::display_resample::ResampleSlot::ComparisonLeft)
-        {
-            Some(div().size_full().into_any_element())
-        } else if let Some(magic) = self.render_magic_content(
-            crate::display_resample::ResampleSlot::ComparisonLeft,
-            window,
-        ) {
-            Some(magic)
-        } else if left_override.is_some() {
-            None
-        } else {
-            self.render_large_image_content(window)
-        };
-        let right_tiled = if self
-            .gpu_display
-            .comparison_includes(crate::display_resample::ResampleSlot::ComparisonRight)
-        {
-            Some(div().size_full().into_any_element())
-        } else {
-            self.render_magic_content(
-                crate::display_resample::ResampleSlot::ComparisonRight,
-                window,
-            )
-        };
-        let left_pane = pane(
-            "comparison-left",
-            left_override.or_else(|| left.cloned()),
-            left_source_dims.unwrap_or((1, 1)),
-            left_viewport,
-            left_pane_size,
-            state.individual_target == Some(false),
-            Some((self.self_handle.clone(), false)),
-            None,
-            left_tiled,
-        );
-        let right_pane = pane(
-            "comparison-right",
-            right_override
-                .or_else(|| state.right_resample.latest_for(&state.path))
-                .or_else(|| right.clone()),
-            right_source_dims.unwrap_or((1, 1)),
-            right_viewport,
-            right_pane_size,
-            state.individual_target == Some(true),
-            Some((self.self_handle.clone(), true)),
-            state.error.as_deref(),
-            right_tiled,
-        );
-
-        let capture = self.self_handle.clone();
-        let wrap = |element: AnyElement,
-                    pick: fn(&mut ComparisonState) -> &mut Option<Bounds<Pixels>>,
-                    handle: gpui_kit::WeakEntity<LumiaApp>| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .on_children_prepainted(move |bounds, _, cx| {
-                    if let Some(bounds) = bounds.first() {
-                        let _ = handle.update(cx, |this, cx| {
-                            if let Some(state) = this.comparison.as_mut() {
-                                let slot = pick(state);
-                                if *slot != Some(*bounds) {
-                                    *slot = Some(*bounds);
-                                    cx.notify();
-                                }
-                            }
-                        });
-                    }
-                })
-                .child(element)
-        };
-
-        div()
-            .id("comparison-view")
-            .size_full()
-            .relative()
-            .flex()
-            .bg(rgb(palette.viewer_bg))
-            .children(self.render_comparison_gpu_composite())
-            .child(wrap(
-                left_pane,
-                |s| &mut s.left_pane_bounds,
-                capture.clone(),
-            ))
-            .child(div().w(px(1.0)).h_full().bg(rgb(palette.border)))
-            .child(wrap(right_pane, |s| &mut s.right_pane_bounds, capture))
-            .into_any_element()
     }
 }

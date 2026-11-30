@@ -10,13 +10,11 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
-base64.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 gpui-kit.workspace = true
 http_client.workspace = true
 reqwest_client.workspace = true
-ring.workspace = true
 futures.workspace = true
 image.workspace = true
 # Spike: must resolve to the wgpu that gpui-ce renders with, so textures are shared.
@@ -30,19 +28,23 @@ semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 trash.workspace = true
 url.workspace = true
 uuid.workspace = true
-zip.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+base64.workspace = true
+ring.workspace = true
 
 [package.metadata.wix]
 upgrade-guid = "07618386-59ac-4b5c-b4e1-ebe4f8aa182e"
 icon = "resources/icon.ico"
 platform = "x64"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.54"

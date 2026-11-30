@@ -6,8 +6,8 @@ use lumia_core::{SettingsGroup, ShortcutId};
 use crate::file_association_state::FileAssociationUiState;
 use crate::update_check::UpdateCheckUiState;
 
-/// An in-progress rectangle drag, in image-local display coordinates (offset
-/// from the image's top-left corner, not yet mapped back to source pixels).
+/// An in-progress rectangle drag, stored in source-image pixel coordinates so
+/// zooming or resizing the window mid-drag never mixes coordinate scales.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AnnotationDrag {
     pub(crate) start_x: f32,
@@ -21,7 +21,6 @@ pub(crate) struct UiState {
     pub(crate) pending_drop_paths: Vec<PathBuf>,
     pub(crate) is_panning: bool,
     pub(crate) is_overview_panning: bool,
-    pub(crate) is_fullscreen: bool,
     pub(crate) show_image_info: bool,
     pub(crate) context_menu_position: Option<Point<Pixels>>,
     pub(crate) last_mouse_position: Option<Point<Pixels>>,
@@ -48,6 +47,8 @@ pub(crate) struct UiState {
     /// Pending text-annotation placement point in source-image coordinates,
     /// set by a click and consumed on Enter in the panel text input.
     pub(crate) pending_text_point: Option<(f32, f32)>,
+    /// Monotonic counter invalidating stale background image-rotation jobs.
+    pub(crate) rotation_generation: u64,
 }
 
 impl Default for UiState {
@@ -57,7 +58,6 @@ impl Default for UiState {
             pending_drop_paths: Vec::new(),
             is_panning: false,
             is_overview_panning: false,
-            is_fullscreen: false,
             show_image_info: false,
             context_menu_position: None,
             last_mouse_position: None,
@@ -74,6 +74,7 @@ impl Default for UiState {
             status_bar_locked: false,
             annotation_drag: None,
             pending_text_point: None,
+            rotation_generation: 0,
         }
     }
 }

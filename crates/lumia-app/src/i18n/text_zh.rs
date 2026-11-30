@@ -171,6 +171,7 @@ pub(super) fn lookup(key: TextKey) -> &'static str {
         TextKey::ReleaseNotes => "更新日志",
         TextKey::OpenReleasesPage => "打开发布页面",
         TextKey::CheckUpdatesOnStartup => "启动时检查更新",
+        TextKey::LoadCommunityIndexOnStartup => "启动时加载社区插件目录",
         TextKey::DownloadAndInstall => "下载并安装",
         TextKey::SkipUpdate => "跳过本次更新",
         TextKey::InstallingUpdate => "正在安装...",

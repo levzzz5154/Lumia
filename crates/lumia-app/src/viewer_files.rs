@@ -7,7 +7,7 @@ use crate::app::LumiaApp;
 use crate::i18n::{tr, TextKey};
 use crate::load_state::PreparedImage;
 use crate::{NextImage, PreviousImage};
-use crate::{APP_TITLE, EDIT_PANEL_WIDTH, PLUGIN_PANEL_WIDTH, STATUS_BAR_HEIGHT};
+use crate::{APP_TITLE, STATUS_BAR_HEIGHT};
 
 impl LumiaApp {
     pub(crate) fn current_image_index(&self) -> Option<usize> {
@@ -110,7 +110,9 @@ impl LumiaApp {
                     // Dropping two images at once opens them side by side.
                     Some(second) => self.start_comparison(second.clone(), cx),
                     // A single image drop exits an active comparison.
-                    None if self.comparison.is_some() => self.close_comparison(cx),
+                    None if self.comparison.is_some() => {
+                        self.close_comparison_with_window(Some(window), cx)
+                    }
                     None => {}
                 }
             }
@@ -161,33 +163,52 @@ impl LumiaApp {
     }
 
     pub(crate) fn delete_current_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ui.context_menu_position = None;
         let Some(path) = self.image_path().map(Path::to_path_buf) else {
-            self.ui.context_menu_position = None;
             cx.notify();
             return;
         };
-        // Pick the sibling to show before removing the deleted file.
-        let next = self.navigation.step_path(&path, 1).map(Path::to_path_buf);
-        if let Err(_error) = crate::shell::delete_file_to_trash(&path) {
-            self.ui.error_message =
-                Some(tr(self.settings.language, TextKey::DeleteFailed).to_string());
-            self.ui.context_menu_position = None;
-            cx.notify();
-            return;
-        }
-        self.navigation.remove(&path);
-        self.ui.context_menu_position = None;
-        if self.navigation.is_empty() {
-            self.clear_current_image(window, cx);
-        } else if let Some(next) = next {
-            self.load_image(next, Some(window), cx);
-        } else {
-            self.clear_current_image(window, cx);
-        }
         cx.notify();
+        let delete_path = path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::shell::delete_file_to_trash(&delete_path) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Err(_error) = result {
+                    if this.image_path() == Some(path.as_path()) {
+                        this.ui.error_message =
+                            Some(tr(this.settings.language, TextKey::DeleteFailed).to_string());
+                        cx.notify();
+                    }
+                    return;
+                }
+                this.evict_cached_preview(&path, Some(window), cx);
+                let still_viewing = this.image_path() == Some(path.as_path());
+                // Pick the sibling to show before removing the deleted file.
+                let next = still_viewing
+                    .then(|| this.navigation.step_path(&path, 1).map(Path::to_path_buf))
+                    .flatten();
+                this.navigation.remove(&path);
+                if still_viewing {
+                    if this.navigation.is_empty() {
+                        this.clear_current_image(window, cx);
+                    } else if let Some(next) = next.filter(|next| next != &path) {
+                        this.load_image(next, Some(window), cx);
+                    } else {
+                        this.clear_current_image(window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn clear_current_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_comparison_with_window(Some(window), cx);
+        self.comfy.reset();
         self.close_plugin_session(cx);
         self.close_edit_session(false, cx);
         self.cancel_preview_preloads();
@@ -199,6 +220,9 @@ impl LumiaApp {
         }
         self.loads.begin_current_load();
         self.loads.clear_display_images();
+        self.display_resample.invalidate_and_drop(Some(window), cx);
+        self.gpu_display
+            .clear_slot(crate::display_resample::ResampleSlot::MainDisplay);
         self.release_retired_images(Some(window), cx);
         self.viewer.clear();
         self.ui.error_message = None;
@@ -208,6 +232,8 @@ impl LumiaApp {
         self.ui.context_menu_position = None;
         self.ui.last_mouse_position = None;
         self.ui.show_image_info = false;
+        self.ui.annotation_drag = None;
+        self.ui.pending_text_point = None;
         self.sync_window_title(window);
         cx.notify();
     }
@@ -249,20 +275,47 @@ impl LumiaApp {
     ///
     /// Every path that puts a newly decoded image on screen goes through
     /// here, which makes it the one place the deferred reset can be applied.
-    pub(crate) fn install_current_image(&mut self, generation: u64, image: PreparedImage) -> bool {
+    pub(crate) fn install_current_image(
+        &mut self,
+        generation: u64,
+        image: PreparedImage,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.loads.set_current_image(generation, image) {
             return false;
         }
+        self.loads
+            .set_display_path(generation, self.image_path().map(Path::to_path_buf));
         // The bitmap on screen just changed, so any cached resample of the
         // previous one is now stale.
-        self.display_resample.invalidate();
+        self.display_resample
+            .invalidate_and_drop(window.as_deref_mut(), cx);
+        if let Some(state) = self.comparison.as_mut() {
+            state.left_resample.invalidate_and_drop(window, cx);
+        }
         self.apply_deferred_viewport_reset();
         true
     }
 
     /// Drop the displayed images, applying any deferred fit reset with them.
-    pub(crate) fn clear_displayed_images(&mut self) {
+    pub(crate) fn clear_displayed_images(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.loads.clear_display_images();
+        self.display_resample
+            .invalidate_and_drop(window.as_deref_mut(), cx);
+        if let Some(state) = self.comparison.as_mut() {
+            state.left_resample.invalidate_and_drop(window, cx);
+        }
+        self.gpu_display
+            .clear_slot(crate::display_resample::ResampleSlot::MainDisplay);
+        if self.comparison.is_some() {
+            self.gpu_display
+                .clear_slot(crate::display_resample::ResampleSlot::ComparisonLeft);
+        }
         self.apply_deferred_viewport_reset();
     }
 
@@ -288,18 +341,14 @@ impl LumiaApp {
     }
     pub(crate) fn viewer_available_size(&self, window: &Window) -> (f32, f32) {
         let viewport_size = window.viewport_size();
-        let panel_width = if self.editing.mode.is_some() {
-            EDIT_PANEL_WIDTH
-        } else if self.plugins.active.is_some() {
-            PLUGIN_PANEL_WIDTH
-        } else {
-            0.0
-        };
+        // Only a locked, visible status bar participates in flex layout; an
+        // unlocked bar overlays absolutely and edit mode hides it completely.
+        let reserves_status_bar = self.ui.status_bar_locked && self.status_bar_visible();
         available_viewer_size(
             f32::from(viewport_size.width),
             f32::from(viewport_size.height),
-            panel_width,
-            self.ui.status_bar_locked,
+            self.right_panel_width(),
+            reserves_status_bar,
         )
     }
 }
@@ -349,6 +398,7 @@ fn format_image_title(image_name: &str, position: Option<(usize, usize)>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EDIT_PANEL_WIDTH;
 
     #[test]
     fn display_scale_distinguishes_fit_and_actual_size() {

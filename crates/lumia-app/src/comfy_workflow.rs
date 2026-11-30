@@ -1,18 +1,20 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
-use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, rgb, AnyElement, Bounds, ColorExt as _, Context, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled,
+    div, px, rgb, AnyElement, Bounds, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Point, StatefulInteractiveElement, Styled,
 };
-use lumia_core::{read_comfy_workflow_from_path, ComfyNode, ComfyNodeMode, ComfyWorkflow};
+use lumia_core::{read_comfy_workflow_from_path, ComfyWorkflow};
 
 use crate::app::LumiaApp;
-use crate::comfy_workflow_graph::node_accent_color;
 use crate::palette::Palette;
+
+#[path = "comfy_workflow_inspector.rs"]
+mod inspector;
 
 pub(crate) const COMFY_PANEL_MIN_WIDTH: f32 = 320.0;
 pub(crate) const COMFY_PANEL_WIDTH: f32 = 540.0;
@@ -24,6 +26,9 @@ pub(crate) const COMFY_INSPECTOR_DEFAULT_HEIGHT: f32 = 240.0;
 const MIN_GRAPH_ZOOM: f32 = 0.08;
 const MAX_GRAPH_ZOOM: f32 = 2.5;
 
+pub(crate) type ComfyNodeRectMap = HashMap<i64, ([f32; 2], [f32; 2], usize, usize)>;
+pub(crate) type FileFingerprint = (Option<SystemTime>, u64);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ComfyResizeDrag {
     PanelWidth,
@@ -32,8 +37,10 @@ pub(crate) enum ComfyResizeDrag {
 }
 
 pub(crate) struct ComfyWorkflowState {
-    pub(crate) workflow: Option<ComfyWorkflow>,
+    pub(crate) workflow: Option<Arc<ComfyWorkflow>>,
+    pub(crate) node_rects: Arc<ComfyNodeRectMap>,
     pub(crate) source_path: Option<PathBuf>,
+    pub(crate) source_fingerprint: Option<FileFingerprint>,
     pub(crate) panel_open: bool,
     pub(crate) panel_width: f32,
     pub(crate) prompts_height: f32,
@@ -60,7 +67,9 @@ impl Default for ComfyWorkflowState {
     fn default() -> Self {
         Self {
             workflow: None,
+            node_rects: Arc::new(HashMap::new()),
             source_path: None,
+            source_fingerprint: None,
             panel_open: false,
             panel_width: COMFY_PANEL_WIDTH,
             prompts_height: COMFY_PROMPTS_DEFAULT_HEIGHT,
@@ -86,7 +95,34 @@ impl Default for ComfyWorkflowState {
 }
 
 impl ComfyWorkflowState {
+    /// Close the workflow panel and clear any transient drag or pan state.
+    pub(crate) fn close_panel(&mut self) {
+        self.panel_open = false;
+        self.is_panning = false;
+        self.last_mouse_pos = None;
+        self.resize_drag = None;
+    }
+
+    /// Clear loaded workflow data while preserving the user's preferred panel
+    /// dimensions.
+    pub(crate) fn reset(&mut self) {
+        self.workflow = None;
+        self.node_rects = Arc::new(HashMap::new());
+        self.source_path = None;
+        self.source_fingerprint = None;
+        self.show_bboxes = false;
+        self.selected_bbox_source = None;
+        self.selected_node_id = None;
+        self.needs_fit = true;
+        self.canvas_bounds = None;
+        self.copied_tag = None;
+        self.close_panel();
+    }
+
     pub(crate) fn fit_to_viewport(&mut self, width: f32, height: f32) {
+        // Always clear `needs_fit` even when the workflow is missing or has no
+        // finite bounds so prepaint never enters an infinite redraw loop.
+        self.needs_fit = false;
         let Some(workflow) = self.workflow.as_ref() else {
             return;
         };
@@ -104,7 +140,6 @@ impl ComfyWorkflowState {
         self.zoom = zoom;
         self.pan_x = (width - scaled_w) * 0.5 - min_x * zoom;
         self.pan_y = (height - scaled_h) * 0.5 - min_y * zoom;
-        self.needs_fit = false;
     }
 
     pub(crate) fn focus_node(&mut self, node_id: i64) {
@@ -118,7 +153,7 @@ impl ComfyWorkflowState {
         let cw = f32::from(bounds.size.width);
         let ch = f32::from(bounds.size.height);
         let [nw, nh] = node.effective_size();
-        let target_zoom = self.zoom.max(0.45).min(1.0);
+        let target_zoom = self.zoom.clamp(0.45, 1.0);
         self.zoom = target_zoom;
         let center_x = node.pos[0] + nw * 0.5;
         let center_y = node.pos[1] + nh * 0.5;
@@ -151,14 +186,13 @@ impl LumiaApp {
     }
 
     pub(crate) fn toggle_comfy_workflow_panel(&mut self, cx: &mut Context<Self>) {
-        if self.comparison_active() {
+        if self.is_viewer_blocked() || self.comparison_active() {
             return;
         }
         if self.comfy.panel_open {
-            self.comfy.panel_open = false;
-            self.comfy.is_panning = false;
-            self.comfy.last_mouse_pos = None;
+            self.comfy.close_panel();
         } else if self.comfy.workflow.is_some() {
+            self.close_plugin_session(cx);
             self.comfy.panel_open = true;
             self.comfy.needs_fit = true;
             self.ui.context_menu_position = None;
@@ -171,24 +205,26 @@ impl LumiaApp {
         generation: u64,
         path: &Path,
         workflow: Option<ComfyWorkflow>,
+        fingerprint: Option<FileFingerprint>,
         cx: &mut Context<Self>,
     ) {
         if !self.loads.is_current(generation) || self.image_path() != Some(path) {
             return;
         }
-        let default_selected = workflow
-            .as_ref()
-            .and_then(|wf| {
-                wf.prompts
-                    .first()
-                    .map(|p| p.node_id)
-                    .or_else(|| wf.nodes.first().map(|n| n.id))
-            });
+        let default_selected = workflow.as_ref().and_then(|wf| {
+            wf.prompts
+                .first()
+                .map(|p| p.node_id)
+                .or_else(|| wf.nodes.first().map(|n| n.id))
+        });
         let default_bbox_source = workflow
             .as_ref()
             .and_then(|wf| wf.bbox_sources.first().map(|s| s.node_id));
-        self.comfy.workflow = workflow;
+        let node_rects = Arc::new(build_node_rects(workflow.as_ref()));
+        self.comfy.workflow = workflow.map(Arc::new);
+        self.comfy.node_rects = node_rects;
         self.comfy.source_path = Some(path.to_path_buf());
+        self.comfy.source_fingerprint = fingerprint;
         self.comfy.selected_node_id = default_selected;
         self.comfy.selected_bbox_source = default_bbox_source;
         self.comfy.needs_fit = true;
@@ -203,23 +239,40 @@ impl LumiaApp {
         generation: u64,
         cx: &mut Context<Self>,
     ) {
-        if self.comfy.source_path.as_deref() == Some(path.as_path()) {
-            return;
-        }
-        self.comfy.workflow = None;
-        self.comfy.source_path = None;
-        self.comfy.selected_node_id = None;
-        self.comfy.selected_bbox_source = None;
-        self.comfy.needs_fit = true;
+        let is_same_path = self.comfy.source_path.as_deref() == Some(path.as_path());
+        let cached_fingerprint = if is_same_path {
+            self.comfy.source_fingerprint
+        } else {
+            self.comfy.workflow = None;
+            self.comfy.node_rects = Arc::new(HashMap::new());
+            self.comfy.source_path = None;
+            self.comfy.source_fingerprint = None;
+            self.comfy.selected_node_id = None;
+            self.comfy.selected_bbox_source = None;
+            self.comfy.needs_fit = true;
+            None
+        };
 
         cx.spawn(async move |this, cx| {
             let scan_path = path.clone();
-            let workflow = cx
+            let loaded = cx
                 .background_executor()
-                .spawn(async move { read_comfy_workflow_from_path(&scan_path) })
+                .spawn(async move {
+                    let fingerprint = file_fingerprint(&scan_path);
+                    if is_same_path
+                        && cached_fingerprint.is_some()
+                        && cached_fingerprint == fingerprint
+                    {
+                        return None;
+                    }
+                    Some((read_comfy_workflow_from_path(&scan_path), fingerprint))
+                })
                 .await;
+            let Some((workflow, fingerprint)) = loaded else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
-                this.install_comfy_workflow(generation, &path, workflow, cx);
+                this.install_comfy_workflow(generation, &path, workflow, fingerprint, cx);
             });
         })
         .detach();
@@ -275,209 +328,78 @@ impl LumiaApp {
             .child(format!("ComfyUI ({node_count})"))
             .into_any_element()
     }
-
-    pub(crate) fn render_comfy_node_inspector(
-        &self,
-        workflow: &ComfyWorkflow,
-        palette: Palette,
-    ) -> AnyElement {
-        let inspector_h = self.comfy.inspector_height;
-        let Some(node) = self
-            .comfy
-            .selected_node_id
-            .and_then(|id| workflow.node_by_id(id))
-        else {
-            return div()
-                .h(px(inspector_h))
-                .flex_none()
-                .p_4()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(rgb(palette.muted_text))
-                .child("Click any node on the graph to inspect its prompt and parameters.")
-                .into_any_element();
-        };
-
-        let accent = node_accent_color(node);
-        let all_node_text = format_node_copy_text(node);
-
-        div()
-            .id("comfy-node-inspector")
-            .h(px(inspector_h))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .bg(rgb(palette.panel_bg))
-            .child(
-                div()
-                    .flex_none()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(rgb(palette.border))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().flex_none().bg(rgb(accent)))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(node.display_title().to_string()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(rgb(palette.muted_text))
-                                    .child(format!("#{}", node.id)),
-                            )
-                            .when(node.mode != ComfyNodeMode::Active, |row| {
-                                row.child(
-                                    div()
-                                        .flex_none()
-                                        .px_1p5()
-                                        .py(px(1.0))
-                                        .rounded_sm()
-                                        .bg(rgb(0x9b6bd6).opacity(0.25))
-                                        .text_xs()
-                                        .text_color(rgb(0xd4b5ff))
-                                        .child(node.mode.label()),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .children(workflow.bbox_source_by_node(node.id).map(|src| {
-                                self.render_node_bbox_toggle_button(node.id, src.boxes.len(), palette)
-                            }))
-                            .child(self.render_comfy_copy_button(
-                                "comfy-inspector-copy-all",
-                                "node",
-                                "Copy Node",
-                                all_node_text,
-                                palette,
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when(node.title.is_some(), |list| {
-                        list.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(palette.muted_text))
-                                .child(format!("Type: {}", node.node_type)),
-                        )
-                    })
-                    .when(node.params.is_empty(), |list| {
-                        list.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(palette.muted_text))
-                                .child("No scalar parameters on this node."),
-                        )
-                    })
-                    .children(node.params.iter().enumerate().map(|(idx, param)| {
-                        let copy_val = param.value.clone();
-                        div()
-                            .p_2()
-                            .rounded_sm()
-                            .bg(gpui_kit::black().opacity(0.22))
-                            .border_1()
-                            .border_color(gpui_kit::white().opacity(0.06))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette.muted_text))
-                                            .child(param.name.clone()),
-                                    )
-                                    .child(self.render_comfy_copy_button(
-                                        ("comfy-param-copy", idx),
-                                        format!("param-{}-{idx}", node.id),
-                                        "Copy",
-                                        copy_val,
-                                        palette,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(rgb(palette.text))
-                                    .child(
-                                        TextView::html(
-                                            format!("comfy-param-text-{}-{idx}", node.id),
-                                            escape_html_plain(&param.value),
-                                        )
-                                        .w_full()
-                                        .min_w_0()
-                                        .selectable(true),
-                                    ),
-                            )
-                    })),
-            )
-            .into_any_element()
-    }
 }
 
-fn format_node_copy_text(node: &ComfyNode) -> String {
-    let mut out = format!("{} (#{}, {})", node.display_title(), node.id, node.node_type);
-    if node.mode != ComfyNodeMode::Active {
-        out.push_str(&format!(" [{}]", node.mode.label()));
-    }
-    for param in &node.params {
-        out.push_str(&format!("\n{}: {}", param.name, param.value));
-    }
-    out
+fn build_node_rects(workflow: Option<&ComfyWorkflow>) -> ComfyNodeRectMap {
+    let Some(workflow) = workflow else {
+        return HashMap::new();
+    };
+    workflow
+        .nodes
+        .iter()
+        .map(|n| {
+            (
+                n.id,
+                (n.pos, n.effective_size(), n.inputs.len(), n.outputs.len()),
+            )
+        })
+        .collect()
 }
 
-fn escape_html_plain(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 16);
-    out.push_str("<p>");
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\n' => out.push_str("<br/>"),
-            _ => out.push(ch),
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_workflow() -> ComfyWorkflow {
+        ComfyWorkflow {
+            nodes: Vec::new(),
+            links: Vec::new(),
+            groups: Vec::new(),
+            prompts: Vec::new(),
+            bbox_sources: Vec::new(),
+            raw_workflow_json: None,
+            raw_prompt_json: None,
+            has_layout: false,
         }
     }
-    out.push_str("</p>");
-    out
+
+    #[test]
+    fn fit_to_viewport_with_empty_workflow_clears_needs_fit() {
+        let mut state = ComfyWorkflowState::default();
+        assert!(state.needs_fit);
+        state.fit_to_viewport(600.0, 400.0);
+        assert!(
+            !state.needs_fit,
+            "missing workflow must still clear needs_fit"
+        );
+
+        state.workflow = Some(Arc::new(empty_workflow()));
+        state.needs_fit = true;
+        state.fit_to_viewport(600.0, 400.0);
+        assert!(
+            !state.needs_fit,
+            "empty workflow without bounds must clear needs_fit to avoid infinite redraws"
+        );
+    }
+
+    #[test]
+    fn close_panel_clears_drag_and_pan_state() {
+        let mut state = ComfyWorkflowState {
+            panel_open: true,
+            is_panning: true,
+            resize_drag: Some(ComfyResizeDrag::PanelWidth),
+            last_mouse_pos: Some(gpui_kit::point(px(12.0), px(34.0))),
+            ..ComfyWorkflowState::default()
+        };
+        state.close_panel();
+        assert!(!state.panel_open);
+        assert!(!state.is_panning);
+        assert!(state.resize_drag.is_none());
+        assert!(state.last_mouse_pos.is_none());
+    }
 }

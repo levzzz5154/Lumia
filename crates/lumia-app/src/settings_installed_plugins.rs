@@ -24,12 +24,7 @@ impl LumiaApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let language = self.settings.language;
-        let busy = matches!(
-            self.plugin_management.status,
-            PluginManagementStatus::Inspecting
-                | PluginManagementStatus::Installing
-                | PluginManagementStatus::Removing { .. }
-        );
+        let busy = self.plugin_management.status.is_busy();
         let choose_handle = self.self_handle.clone();
         let mut content = div().flex().flex_col().gap_4();
 
@@ -155,6 +150,11 @@ impl LumiaApp {
     ) -> Option<AnyElement> {
         let pending = self.plugin_management.pending.as_ref()?;
         let language = self.settings.language;
+        let busy = self.plugin_management.status.is_busy();
+        let installing = matches!(
+            self.plugin_management.status,
+            PluginManagementStatus::Installing
+        );
         let install_handle = self.self_handle.clone();
         let cancel_handle = self.self_handle.clone();
         let version_context = pending
@@ -199,7 +199,7 @@ impl LumiaApp {
                             "confirm-plugin-install",
                             tr(language, TextKey::Install),
                             true,
-                            false,
+                            busy,
                             move |_, _, cx| {
                                 let _ = install_handle.update(cx, |this, cx| {
                                     this.confirm_plugin_install(cx);
@@ -210,7 +210,7 @@ impl LumiaApp {
                             "cancel-plugin-install",
                             tr(language, TextKey::Cancel),
                             false,
-                            false,
+                            installing,
                             move |_, _, cx| {
                                 let _ = cancel_handle.update(cx, |this, cx| {
                                     this.cancel_plugin_install(cx);
@@ -285,9 +285,11 @@ impl LumiaApp {
 }
 
 fn restart_suffix(language: Language, required: bool) -> String {
-    required
-        .then(|| format!(" — {}", tr(language, TextKey::RestartRequired)))
-        .unwrap_or_default()
+    if required {
+        format!(" — {}", tr(language, TextKey::RestartRequired))
+    } else {
+        String::new()
+    }
 }
 
 pub(crate) fn permission_summary(

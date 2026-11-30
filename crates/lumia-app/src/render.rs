@@ -1,4 +1,3 @@
-use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
 use gpui_kit::{
     div, img, px, rgb, App, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Render, ScrollDelta,
@@ -9,21 +8,19 @@ use crate::app::LumiaApp;
 use crate::i18n::{tr, TextKey};
 use crate::palette::Palette;
 use crate::util::status_message;
-use crate::{Quit, ToggleComfyBBoxes, ToggleComfyWorkflow};
+use crate::{Quit, ToggleComfyBBoxes, ToggleComfyWorkflow, APP_TITLE};
 
 impl Render for LumiaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_window_title(window);
-        let component_theme_mode = ComponentThemeMode::Dark;
-        if Theme::global(cx).mode != component_theme_mode {
-            Theme::change(component_theme_mode, None, cx);
-        }
 
         let palette = self.palette(window);
         self.sync_annotation_text_input(window, cx);
         self.sync_community_search_input(window, cx);
         self.schedule_viewer_resamples(window, cx);
-        self.refresh_large_image_tiles(window, cx);
+        if !self.uses_magic_display() {
+            self.refresh_large_image_tiles(window, cx);
+        }
 
         div()
             .id("lumia-root")
@@ -63,8 +60,29 @@ impl Render for LumiaApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.comfy.resize_drag.is_some() {
-                        this.comfy.resize_drag = None;
+                    let mut changed = false;
+                    if this.comfy.resize_drag.take().is_some() {
+                        changed = true;
+                    }
+                    if this.editing.crop_drag.take().is_some() {
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
+                    if this.comfy.resize_drag.take().is_some() {
+                        changed = true;
+                    }
+                    if this.editing.crop_drag.take().is_some() {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -110,7 +128,7 @@ impl LumiaApp {
                     .text_lg()
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.text))
-                    .child("Lumia"),
+                    .child(APP_TITLE),
             )
             .child(
                 div()
@@ -281,9 +299,12 @@ impl LumiaApp {
             viewer
                 .child(status_message("error-state", message, palette.error_text))
                 .children(self.render_image_info_overlay(window, cx))
-                .children(self.render_context_menu(palette, cx))
+                .children(self.render_context_menu(window, palette, cx))
         } else if self.comparison_active() {
-            viewer.child(self.render_comparison(window, palette))
+            viewer
+                .child(self.render_comparison(window, palette))
+                .children(self.render_image_info_overlay(window, cx))
+                .children(self.render_context_menu(window, palette, cx))
         } else if let Some(path) = self.image_path() {
             // Cloning this Arc is constant-time and avoids copying or hashing
             // the full pixel buffer during every render.
@@ -295,6 +316,7 @@ impl LumiaApp {
             // processing, keep showing the previous filtered bitmap instead
             // of falling back to unfiltered GPU sampling mid-gesture.
             let mut shown = prepared.cloned();
+            let rotation = self.viewer.rotation_quarter_turns() % 4;
             if let (Some(_), Some((display_width, display_height))) =
                 (prepared.as_ref(), display_size)
             {
@@ -305,11 +327,14 @@ impl LumiaApp {
                     height: display_height.round().max(1.0) as u32,
                     region: None,
                     source_dimensions: None,
+                    rotation_quarter_turns: rotation,
                     pixels: None,
                 };
                 if let Some(resampled) = self.display_resample.ready(&key) {
                     shown = Some(resampled);
-                } else if let Some(previous) = self.display_resample.latest_for(path) {
+                } else if let Some(previous) =
+                    self.display_resample.latest_for_rotation(path, rotation)
+                {
                     shown = Some(previous);
                 }
             }
@@ -397,12 +422,12 @@ impl LumiaApp {
                 }))
                 .children(self.render_image_overview(window, palette, cx))
                 .children(self.render_image_info_overlay(window, cx))
-                .children(self.render_context_menu(palette, cx))
+                .children(self.render_context_menu(window, palette, cx))
         } else {
             viewer
                 .child(self.render_empty_state(palette, cx))
                 .children(self.render_image_info_overlay(window, cx))
-                .children(self.render_context_menu(palette, cx))
+                .children(self.render_context_menu(window, palette, cx))
         }
     }
 }

@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use gpui_kit::Context;
 use lumia_core::Language;
 use lumia_plugin_api::PluginManifest;
+use lumia_plugin_host::{jpeg2000_manifest, jpeg_xl_manifest, photoshop_manifest};
 
 use crate::app::LumiaApp;
 use crate::i18n::{tr, TextKey};
-use crate::plugin_catalog::{jpeg2000_manifest, jpeg_xl_manifest, photoshop_manifest};
 use crate::professional_preview::{decode_professional_preview, ProfessionalDecodeError};
 
 pub(crate) fn is_professional_path(path: &Path) -> bool {
@@ -25,6 +25,8 @@ impl LumiaApp {
     ) {
         let Some(manifest) = self.professional_decoder_manifest(&path) else {
             self.loads.finish_decode(generation);
+            self.clear_displayed_images(None, cx);
+            self.release_retired_images(None, cx);
             self.ui.error_message = Some(professional_error_message(
                 self.settings.language,
                 &path,
@@ -52,10 +54,13 @@ impl LumiaApp {
                 }
                 match result {
                     Ok(preview) => {
+                        let dimensions = (preview.metadata.width, preview.metadata.height);
+                        this.loads
+                            .set_source_dimensions(generation, Some(dimensions));
                         if let Some(document) = this.viewer.document_mut() {
                             document.metadata = Some(preview.metadata);
                         }
-                        this.install_current_image(generation, preview.image);
+                        this.install_current_image(generation, preview.image, None, cx);
                         this.release_retired_images(None, cx);
                         this.ui.error_message = None;
                         if this.viewer.rotation_quarter_turns() != 0 {
@@ -64,7 +69,7 @@ impl LumiaApp {
                     }
                     Err(ProfessionalDecodeError::Cancelled) => {}
                     Err(error) => {
-                        this.clear_displayed_images();
+                        this.clear_displayed_images(None, cx);
                         this.release_retired_images(None, cx);
                         this.ui.error_message = Some(professional_error_message(
                             this.settings.language,

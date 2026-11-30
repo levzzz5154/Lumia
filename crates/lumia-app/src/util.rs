@@ -3,13 +3,40 @@ use gpui_kit::{div, rgb, InteractiveElement, IntoElement, ParentElement, Styled}
 use lumia_core::{ImageLoadError, Language, LargeImageError};
 use std::{
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::i18n::{tr, TextKey};
 
+pub(crate) const LARGE_IMAGE_DISK_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const LARGE_IMAGE_CACHE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const LARGE_IMAGE_PART_GRACE_PERIOD: Duration = Duration::from_secs(5 * 60);
+
+pub(crate) fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+}
+
+pub(crate) fn private_cache_subdir(name: &str) -> PathBuf {
+    let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+    let root = base.join("lumia");
+    let dir = root.join(name);
+    let _ = ensure_private_dir(&root);
+    let _ = ensure_private_dir(&dir);
+    dir
+}
+
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
 
 pub(crate) fn status_message(
     id: &'static str,
@@ -87,6 +114,14 @@ pub(crate) fn format_large_image_error(language: Language, error: &LargeImageErr
 }
 
 pub(crate) fn cleanup_large_image_cache(cache_dir: &Path, max_bytes: u64) -> io::Result<()> {
+    cleanup_large_image_cache_protecting(cache_dir, max_bytes, None)
+}
+
+pub(crate) fn cleanup_large_image_cache_protecting(
+    cache_dir: &Path,
+    max_bytes: u64,
+    protected: Option<&Path>,
+) -> io::Result<()> {
     if !cache_dir.is_dir() {
         return Ok(());
     }
@@ -105,33 +140,46 @@ pub(crate) fn cleanup_large_image_cache(cache_dir: &Path, max_bytes: u64) -> io:
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
-        if name.ends_with(".part") {
-            let _ = fs::remove_file(path);
-            continue;
-        }
-        if !name.ends_with(".bgra") {
-            continue;
-        }
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
         let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
-        if now
-            .duration_since(modified)
-            .is_ok_and(|age| age > LARGE_IMAGE_CACHE_MAX_AGE)
+        if name.ends_with(".part") {
+            if now
+                .duration_since(modified)
+                .is_ok_and(|age| age > LARGE_IMAGE_PART_GRACE_PERIOD)
+            {
+                let _ = fs::remove_file(path);
+            }
+            continue;
+        }
+        if !name.ends_with(".bgra") {
+            continue;
+        }
+        let is_protected = protected.is_some_and(|p| p == path);
+        if !is_protected
+            && now
+                .duration_since(modified)
+                .is_ok_and(|age| age > LARGE_IMAGE_CACHE_MAX_AGE)
         {
             let _ = fs::remove_file(path);
             continue;
         }
-        cache_files.push((path, metadata.len(), modified));
+        cache_files.push((path, metadata.len(), modified, is_protected));
     }
 
-    cache_files.sort_by_key(|(_, _, modified)| *modified);
-    let mut total = cache_files.iter().map(|(_, bytes, _)| *bytes).sum::<u64>();
-    for (path, bytes, _) in cache_files {
+    cache_files.sort_by_key(|(_, _, modified, _)| *modified);
+    let mut total = cache_files
+        .iter()
+        .map(|(_, bytes, _, _)| *bytes)
+        .sum::<u64>();
+    for (path, bytes, _, is_protected) in cache_files {
         if total <= max_bytes {
             break;
+        }
+        if is_protected {
+            continue;
         }
         if fs::remove_file(path).is_ok() {
             total = total.saturating_sub(bytes);
@@ -157,29 +205,53 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_removes_partial_files_and_enforces_budget() {
+    fn cleanup_preserves_recent_part_removes_stale_part_and_enforces_budget() {
         let dir = temp_dir("budget");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("broken.bgra.part"), [0; 4]).unwrap();
-        fs::write(dir.join("first.bgra"), [1; 4]).unwrap();
-        fs::write(dir.join("second.bgra"), [2; 4]).unwrap();
+        let active_part = dir.join("active.bgra.part");
+        let stale_part = dir.join("broken.bgra.part");
+        let first = dir.join("first.bgra");
+        let second = dir.join("second.bgra");
+        fs::write(&active_part, [0; 4]).unwrap();
+        fs::write(&stale_part, [0; 4]).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10 * 60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_part)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        fs::write(&first, [1; 4]).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&first)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        fs::write(&second, [2; 4]).unwrap();
         fs::write(dir.join("keep.txt"), b"keep").unwrap();
 
-        cleanup_large_image_cache(&dir, 4).unwrap();
-        assert!(!dir.join("broken.bgra.part").exists());
-        let cache_bytes = fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|value| value == "bgra")
-            })
-            .map(|entry| entry.metadata().unwrap().len())
-            .sum::<u64>();
-        assert!(cache_bytes <= 4);
+        cleanup_large_image_cache_protecting(&dir, 4, Some(&first)).unwrap();
+        assert!(
+            active_part.exists(),
+            "recent .part must not race active builds"
+        );
+        assert!(!stale_part.exists(), "stale .part should be pruned");
+        assert!(first.exists(), "protected raster must not be evicted");
+        assert!(!second.exists(), "unprotected raster should be evicted");
         assert!(dir.join("keep.txt").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_sets_0700_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("private");
+        ensure_private_dir(&dir).unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
         fs::remove_dir_all(dir).unwrap();
     }
 

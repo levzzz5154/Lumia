@@ -1,6 +1,6 @@
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::WindowExt;
-use gpui_kit::{Context, Window};
+use gpui_kit::{App, Context, Window};
 use lumia_core::{CropRect, Language};
 
 use crate::app::LumiaApp;
@@ -18,6 +18,9 @@ enum DiscardAction {
 /// Whether the active edit session carries unapplied changes that would be
 /// lost if the user switches modes or closes the edit panel.
 fn edit_session_has_changes(state: &EditState) -> bool {
+    if !state.dirty {
+        return false;
+    }
     match state.mode {
         Some(EditMode::Crop) => {
             state.crop_aspect != CropAspect::Free
@@ -30,6 +33,16 @@ fn edit_session_has_changes(state: &EditState) -> bool {
         }
         None => false,
     }
+}
+
+fn live_resize_inputs_differ(
+    source_width: u32,
+    source_height: u32,
+    width_text: &str,
+    height_text: &str,
+) -> bool {
+    width_text.trim().parse::<u32>().ok() != Some(source_width)
+        || height_text.trim().parse::<u32>().ok() != Some(source_height)
 }
 
 /// Localized strings for the discard-confirmation dialog. Kept in this module
@@ -51,6 +64,30 @@ fn discard_texts(language: Language) -> (&'static str, &'static str, &'static st
 }
 
 impl LumiaApp {
+    fn has_unsaved_edit_changes(&self, cx: &App) -> bool {
+        if !self.editing.dirty {
+            return false;
+        }
+        if self.editing.mode == Some(EditMode::Resize) {
+            if !self.editing.lock_aspect {
+                return true;
+            }
+            if let (Some(width_input), Some(height_input)) =
+                (&self.editing.width_input, &self.editing.height_input)
+            {
+                let width_text = width_input.read(cx).value();
+                let height_text = height_input.read(cx).value();
+                return live_resize_inputs_differ(
+                    self.editing.source_width,
+                    self.editing.source_height,
+                    width_text.as_str(),
+                    height_text.as_str(),
+                );
+            }
+        }
+        edit_session_has_changes(&self.editing)
+    }
+
     /// Closes the edit session, confirming with the user first when the
     /// current edits have not been applied. Used by the panel's close and
     /// cancel controls; navigation keeps calling `close_edit_session` directly.
@@ -59,7 +96,7 @@ impl LumiaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if edit_session_has_changes(&self.editing) {
+        if self.has_unsaved_edit_changes(cx) {
             self.prompt_discard_edit_changes(DiscardAction::Close, window, cx);
             return;
         }
@@ -75,7 +112,7 @@ impl LumiaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if edit_session_has_changes(&self.editing) {
+        if self.has_unsaved_edit_changes(cx) {
             self.editing.show_menu = false;
             self.ui.context_menu_position = None;
             cx.notify();
@@ -141,9 +178,23 @@ mod tests {
             source_width: 100,
             source_height: 80,
             crop_rect: CropRect::new(5, 5, 90, 70),
+            dirty: true,
             ..EditState::default()
         };
         assert!(edit_session_has_changes(&state));
+    }
+
+    #[test]
+    fn exported_edit_session_does_not_prompt_to_discard() {
+        let state = EditState {
+            mode: Some(EditMode::Crop),
+            source_width: 100,
+            source_height: 80,
+            crop_rect: CropRect::new(5, 5, 90, 70),
+            dirty: false,
+            ..EditState::default()
+        };
+        assert!(!edit_session_has_changes(&state));
     }
 
     #[test]
@@ -153,6 +204,7 @@ mod tests {
             source_width: 100,
             source_height: 80,
             crop_aspect: CropAspect::Square,
+            dirty: true,
             ..EditState::default()
         };
         assert!(edit_session_has_changes(&state));
@@ -181,6 +233,7 @@ mod tests {
             resize_width: 50,
             resize_height: 40,
             lock_aspect: true,
+            dirty: true,
             ..EditState::default()
         };
         assert!(edit_session_has_changes(&state));
@@ -195,9 +248,18 @@ mod tests {
             resize_width: 100,
             resize_height: 80,
             lock_aspect: false,
+            dirty: true,
             ..EditState::default()
         };
         assert!(edit_session_has_changes(&state));
+    }
+
+    #[test]
+    fn live_resize_input_detection_trims_and_catches_invalid_text() {
+        assert!(!live_resize_inputs_differ(100, 80, " 100 ", "80"));
+        assert!(live_resize_inputs_differ(100, 80, "0", "80"));
+        assert!(live_resize_inputs_differ(100, 80, "abc", "80"));
+        assert!(live_resize_inputs_differ(100, 80, "50", "40"));
     }
 
     #[test]

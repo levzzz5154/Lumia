@@ -60,6 +60,14 @@ impl LumiaApp {
     /// Places the pending text annotation at the click point using the current
     /// input value, then clears the input for the next annotation.
     pub(crate) fn commit_pending_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .plugins
+            .active
+            .as_ref()
+            .is_none_or(|active| active.busy)
+        {
+            return;
+        }
         let Some((x, y)) = self.ui.pending_text_point else {
             return;
         };

@@ -1,24 +1,26 @@
 use std::{path::PathBuf, sync::Arc, thread};
 
-use async_channel;
+use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
 use gpui_kit::{px, size, App, AppContext, Bounds, WindowBounds, WindowOptions};
 use reqwest_client::ReqwestClient;
 
 use crate::{
-    app::LumiaApp, custom_icons::CustomAssets, large_image::large_image_cache_dir, single_instance,
-    util::cleanup_large_image_cache, Quit, APP_TITLE,
+    app::LumiaApp,
+    custom_icons::CustomAssets,
+    large_image::large_image_cache_dir,
+    single_instance,
+    util::{cleanup_large_image_cache, LARGE_IMAGE_DISK_CACHE_BYTES},
+    Quit, APP_TITLE,
 };
-
-const LARGE_IMAGE_DISK_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 pub(crate) fn run_gui(initial_path: Option<PathBuf>) -> anyhow::Result<()> {
     let Some(primary_instance) = single_instance::acquire(initial_path.as_deref())? else {
         return Ok(());
     };
-    let cache_dir = large_image_cache_dir();
     let _ = thread::Builder::new()
         .name("lumia-large-cache-cleanup".into())
         .spawn(move || {
+            let cache_dir = large_image_cache_dir();
             let _ = cleanup_large_image_cache(&cache_dir, LARGE_IMAGE_DISK_CACHE_BYTES);
         });
 
@@ -34,6 +36,7 @@ pub(crate) fn run_gui(initial_path: Option<PathBuf>) -> anyhow::Result<()> {
     });
     application.run(move |cx: &mut App| {
         gpui_kit::init(cx);
+        Theme::change(ComponentThemeMode::Dark, None, cx);
         let http_client = ReqwestClient::user_agent(concat!("Lumia/", env!("CARGO_PKG_VERSION")))
             .expect("failed to initialize Lumia HTTP client");
         cx.set_global(LumiaHttp(Arc::new(http_client)));
@@ -67,11 +70,9 @@ pub(crate) fn open_viewer_window(initial_path: Option<PathBuf>, cx: &mut App) {
             view.update(cx, |app, cx| {
                 app.set_self_handle(view.downgrade(), cx);
                 app.maybe_check_for_updates_on_startup(cx);
-                // Seed the community plugin index lazily so the official
-                // RAW/Annotation plugins show up in the browser without a
-                // manual Refresh. Silent on failure; renders the cached
-                // copy when offline.
-                app.load_community_index(false, cx);
+                if app.settings.load_community_index_on_startup {
+                    app.load_community_index(false, cx);
+                }
             });
             view
         },

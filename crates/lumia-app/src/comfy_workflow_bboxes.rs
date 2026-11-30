@@ -204,7 +204,8 @@ impl LumiaApp {
                     let selected = active_id == Some(src.node_id);
                     let node_id = src.node_id;
                     let handle_i = handle.clone();
-                    let short_title = crate::comfy_workflow_graph::truncate_single_line(&src.title, 22);
+                    let short_title =
+                        crate::comfy_workflow_graph::truncate_single_line(&src.title, 22);
                     div()
                         .id(("comfy-bbox-source-pill", idx))
                         .px_2()
@@ -244,7 +245,7 @@ impl LumiaApp {
     }
 
     pub(crate) fn toggle_comfy_bboxes(&mut self, cx: &mut Context<Self>) {
-        if self.comparison_active() {
+        if self.is_viewer_blocked() || self.comparison_active() {
             return;
         }
         if self.comfy_bbox_count() > 0 || self.comfy.show_bboxes {
@@ -287,7 +288,9 @@ impl LumiaApp {
                     rgb(palette.accent)
                 })
             })
-            .tooltip(|window, cx| Tooltip::new("Toggle ComfyUI Bounding Boxes (B)").build(window, cx))
+            .tooltip(|window, cx| {
+                Tooltip::new("Toggle ComfyUI Bounding Boxes (B)").build(window, cx)
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -375,7 +378,7 @@ fn render_single_bbox(
             .enumerate()
             .map(|(sidx, &swatch)| {
                 div()
-                    .id(("comfy-bbox-swatch", idx * 16 + sidx))
+                    .id(format!("comfy-bbox-swatch-{idx}-{sidx}"))
                     .flex_none()
                     .w(px(10.0))
                     .h(px(10.0))
@@ -419,11 +422,42 @@ fn render_single_bbox(
     card.into_any_element()
 }
 
-fn rotate_normalized_rect(x: f32, y: f32, w: f32, h: f32, quarter_turns: u8) -> (f32, f32, f32, f32) {
+fn rotate_normalized_rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    quarter_turns: u8,
+) -> (f32, f32, f32, f32) {
     match quarter_turns % 4 {
         1 => (1.0 - (y + h), x, h, w),
         2 => (1.0 - (x + w), 1.0 - (y + h), w, h),
         3 => (y, 1.0 - (x + w), h, w),
         _ => (x, y, w, h),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_normalized_rect_stays_within_unit_bounds() {
+        let (x, y, w, h) = (0.1, 0.2, 0.35, 0.45);
+        for turns in 0..4 {
+            let (rx, ry, rw, rh) = rotate_normalized_rect(x, y, w, h, turns);
+            assert!((0.0..=1.0).contains(&rx), "turn {turns}: rx={rx}");
+            assert!((0.0..=1.0).contains(&ry), "turn {turns}: ry={ry}");
+            assert!(rw >= 0.0 && rx + rw <= 1.0 + 1e-6, "turn {turns}");
+            assert!(rh >= 0.0 && ry + rh <= 1.0 + 1e-6, "turn {turns}");
+        }
+        let mut rect = (x, y, w, h);
+        for _ in 0..4 {
+            rect = rotate_normalized_rect(rect.0, rect.1, rect.2, rect.3, 1);
+        }
+        assert!((rect.0 - x).abs() < 1e-5);
+        assert!((rect.1 - y).abs() < 1e-5);
+        assert!((rect.2 - w).abs() < 1e-5);
+        assert!((rect.3 - h).abs() < 1e-5);
     }
 }

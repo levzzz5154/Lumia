@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use anyhow::{bail, Context as _};
+use anyhow::{bail, ensure, Context as _};
 
 use super::association_formats::{extensions_for_linux_mime, ASSOCIATION_FORMATS};
 use crate::persistence::{load_file_association_preferences, save_file_association_preferences};
@@ -31,7 +31,7 @@ pub(super) fn register(exe_path: &Path) -> anyhow::Result<()> {
          MimeType={};\n\
          NoDisplay=false\n\
          StartupNotify=false\n",
-        desktop_exec_path(exe_path),
+        desktop_exec_path(exe_path)?,
         mime_types()
     );
     std::fs::write(applications_dir.join(DESKTOP_FILE_ID), desktop_content)?;
@@ -138,28 +138,74 @@ pub(super) fn open_default_apps_settings() -> anyhow::Result<()> {
 }
 
 pub(super) fn open_url_in_browser(url: &str) -> anyhow::Result<()> {
-    let status = Command::new("xdg-open")
-        .arg(url)
-        .status()
-        .with_context(|| format!("xdg-open {url:?}"))?;
-    if !status.success() {
-        bail!("`xdg-open {url:?}` exited with {status}");
-    }
-    Ok(())
+    crate::shell::validate_http_url(url)?;
+    // `xdg-open` rejects `--` as an unexpected option on standard freedesktop
+    // implementations, so scheme validation above also guarantees `url` never
+    // starts with `-`.
+    spawn_detached(
+        Command::new("xdg-open").arg(url),
+        &format!("xdg-open {url:?}"),
+    )
+}
+
+pub(super) fn launch_verified_installer(path: &Path) -> anyhow::Result<()> {
+    let safe_path = safe_xdg_path(path)?;
+    spawn_detached(
+        Command::new("xdg-open").arg(&safe_path),
+        &format!("xdg-open {}", safe_path.display()),
+    )
 }
 
 pub(super) fn open_file_location(path: &Path) -> anyhow::Result<()> {
     // Linux file managers have no portable "reveal this file" switch, so open
     // the containing folder and let the file manager present it.
-    let parent = path.parent().unwrap_or(path);
-    let status = Command::new("xdg-open")
-        .arg(parent)
-        .status()
-        .with_context(|| format!("xdg-open {parent:?}"))?;
-    if !status.success() {
-        bail!("`xdg-open {parent:?}` exited with {status}");
-    }
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(path);
+    let safe_parent = safe_xdg_path(parent)?;
+    spawn_detached(
+        Command::new("xdg-open").arg(&safe_parent),
+        &format!("xdg-open {}", safe_parent.display()),
+    )
+}
+
+fn spawn_detached(command: &mut Command, context: &str) -> anyhow::Result<()> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawn {context}"))?;
+    let _ = std::thread::Builder::new()
+        .name("lumia-shell-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
+}
+
+fn safe_xdg_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::fs::canonicalize(path)
+            .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(path)))
+            .with_context(|| format!("resolve path {}", path.display()))?
+    };
+    let display = resolved.to_string_lossy();
+    ensure!(
+        !display.starts_with('-'),
+        "refusing to pass flag-like path to xdg-open: {}",
+        resolved.display()
+    );
+    ensure!(
+        !display
+            .bytes()
+            .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r'),
+        "refusing to pass control-character path to xdg-open"
+    );
+    Ok(resolved)
 }
 
 fn restore_managed_defaults() -> anyhow::Result<()> {
@@ -245,14 +291,19 @@ fn applications_dir() -> anyhow::Result<PathBuf> {
     Ok(data_home()?.join("applications"))
 }
 
-fn desktop_exec_path(path: &Path) -> String {
-    let escaped = path
-        .to_string_lossy()
+fn desktop_exec_path(path: &Path) -> anyhow::Result<String> {
+    let raw = path.to_string_lossy();
+    ensure!(
+        !raw.bytes().any(|byte| byte < 0x20 || byte == 0x7f),
+        "executable path contains disallowed control characters"
+    );
+    let escaped = raw
         .replace('\\', r"\\")
         .replace('"', "\\\"")
         .replace('`', "\\`")
-        .replace('$', "\\$");
-    format!("\"{escaped}\"")
+        .replace('$', "\\$")
+        .replace('%', "%%");
+    Ok(format!("\"{escaped}\""))
 }
 
 fn install_icon(icons_dir: &Path) -> anyhow::Result<()> {
@@ -293,7 +344,7 @@ fn refresh_mime_database(directory: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{desktop_exec_path, mime_types};
+    use super::{desktop_exec_path, mime_types, open_url_in_browser, safe_xdg_path};
     use std::path::Path;
 
     #[test]
@@ -309,8 +360,33 @@ mod tests {
     #[test]
     fn desktop_exec_quotes_shell_sensitive_paths() {
         assert_eq!(
-            desktop_exec_path(Path::new("/tmp/Lumia $Build/app")),
+            desktop_exec_path(Path::new("/tmp/Lumia $Build/app")).unwrap(),
             r#""/tmp/Lumia \$Build/app""#
         );
+    }
+
+    #[test]
+    fn desktop_exec_escapes_percent_and_rejects_newlines() {
+        assert_eq!(
+            desktop_exec_path(Path::new("/opt/100%lumia/%f/lumia-app")).unwrap(),
+            r#""/opt/100%%lumia/%%f/lumia-app""#
+        );
+        assert!(desktop_exec_path(Path::new("/tmp/lumia\nExec=evil")).is_err());
+        assert!(desktop_exec_path(Path::new("/tmp/lumia\rExec=evil")).is_err());
+        assert!(desktop_exec_path(Path::new("/tmp/lumia\0evil")).is_err());
+    }
+
+    #[test]
+    fn safe_xdg_path_normalizes_leading_dash_relative_paths() {
+        let resolved = safe_xdg_path(Path::new("-leading-dash")).unwrap();
+        assert!(resolved.is_absolute());
+        assert!(!resolved.to_string_lossy().starts_with('-'));
+    }
+
+    #[test]
+    fn open_url_in_browser_rejects_non_http_and_option_like_inputs() {
+        assert!(open_url_in_browser("file:///etc/passwd").is_err());
+        assert!(open_url_in_browser("--help").is_err());
+        assert!(open_url_in_browser("javascript:alert(1)").is_err());
     }
 }

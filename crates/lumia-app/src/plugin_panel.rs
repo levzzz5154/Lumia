@@ -103,7 +103,11 @@ impl LumiaApp {
                         .px_4()
                         .pb_3()
                         .text_xs()
-                        .text_color(rgb(palette.error_text))
+                        .text_color(rgb(if self.plugins.feedback_is_error {
+                            palette.error_text
+                        } else {
+                            palette.muted_text
+                        }))
                         .child(feedback.clone())
                 }))
                 .into_any_element(),

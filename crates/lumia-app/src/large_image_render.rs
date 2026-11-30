@@ -88,7 +88,7 @@ impl LargeImageViewGeometry {
             || viewport_width <= 0.0
             || viewport_height <= 0.0
             || scale <= 0.0
-            || rotation_quarter_turns % 4 != 0
+            || !rotation_quarter_turns.is_multiple_of(4)
         {
             return None;
         }

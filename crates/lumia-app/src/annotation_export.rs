@@ -2,61 +2,92 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::{Context, Window};
 use lumia_core::{
-    blend_text_raster, export_decoded_image, rasterize_text_line, Annotation, DecodedImage,
-    ImageExportFormat,
+    blend_text_raster, export_decoded_image_with_metadata,
+    load_decoded_image_from_path_with_policy, rasterize_text_line, read_export_metadata_from_path,
+    rotate_decoded_image, Annotation, DecodeCancellation, DecodePolicy, DecodedImage,
+    ExportMetadata, ImageEditPolicy, ImageExportFormat,
 };
 
 use crate::app::LumiaApp;
 use crate::i18n::{tr, TextKey};
+use crate::load_state::PreparedImage;
+use crate::util::is_svg_path;
 
 impl LumiaApp {
     pub(crate) fn plugin_canvas_available(&self) -> bool {
-        if self.image_path().is_some_and(|path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(lumia_core::is_raw_image_extension)
-        }) {
+        if self.comparison_active() || self.loads.is_animated() || self.loads.is_decoding() {
             return false;
         }
-
-        let Some(source_dimensions) = self.viewer.display_dimensions() else {
+        let Some(path) = self.image_path() else {
             return false;
         };
-        self.loads
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default();
+        if lumia_core::is_raw_image_extension(extension) || is_svg_path(path) {
+            return false;
+        }
+        let Some((width, height)) = self.viewer.display_dimensions() else {
+            return false;
+        };
+        let source_bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .unwrap_or(u64::MAX);
+        if source_bytes > ImageEditPolicy::default().max_output_bytes {
+            return false;
+        }
+        let Some(display) = self
+            .loads
             .display_image(self.viewer.rotation_quarter_turns())
-            .is_some_and(|image| {
-                image.dimensions() == source_dimensions && image.pixels_bgra8().is_some()
-            })
+        else {
+            return false;
+        };
+        if display.pixels_bgra8().is_none() {
+            return false;
+        }
+        // Images >6 MP use a downscaled display preview; allow them whenever
+        // full-resolution decoding is supported on export.
+        display.dimensions() == (width, height)
+            || lumia_core::is_built_in_editable_extension(extension)
     }
 
     pub(crate) fn export_annotation_copy(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let Some(source_path) = self.image_path().map(Path::to_path_buf) else {
             return;
         };
-        let Some(prepared) = self
-            .loads
-            .display_image(self.viewer.rotation_quarter_turns())
-        else {
-            self.plugins.feedback =
-                Some(tr(self.settings.language, TextKey::AnnotationNotReady).into());
+        let Some(expected_dimensions) = self.viewer.display_dimensions() else {
+            self.plugins
+                .set_feedback_error(tr(self.settings.language, TextKey::AnnotationNotReady));
             cx.notify();
             return;
         };
-        let Some(pixels) = prepared.pixels_bgra8().map(ToOwned::to_owned) else {
-            self.plugins.feedback =
-                Some(tr(self.settings.language, TextKey::AnnotationPixelsUnavailable).into());
+        let rotation = self.viewer.rotation_quarter_turns();
+        let Some(prepared) = self.loads.display_image(rotation).cloned() else {
+            self.plugins
+                .set_feedback_error(tr(self.settings.language, TextKey::AnnotationNotReady));
             cx.notify();
             return;
         };
-        let (width, height) = prepared.dimensions();
+        if prepared.pixels_bgra8().is_none() {
+            self.plugins.set_feedback_error(tr(
+                self.settings.language,
+                TextKey::AnnotationPixelsUnavailable,
+            ));
+            cx.notify();
+            return;
+        }
         let annotations = self.annotations.items().to_vec();
         let default_name = annotation_export_name(&source_path);
         let default_directory = source_path.parent().map(Path::to_path_buf);
         let invalid_format_error =
             tr(self.settings.language, TextKey::AnnotationChooseFormat).to_string();
+        let pixels_unavailable_error =
+            tr(self.settings.language, TextKey::AnnotationPixelsUnavailable).to_string();
         let exported_label = tr(self.settings.language, TextKey::AnnotationExported);
         let generation = self.plugins.generation;
-        self.plugins.feedback = None;
+        self.plugins.clear_feedback();
         if let Some(active) = self.plugins.active.as_mut() {
             active.busy = true;
         }
@@ -81,16 +112,25 @@ impl LumiaApp {
                 if output_path.extension().is_none() {
                     output_path.set_extension("png");
                 }
-                export_annotations(
-                    DecodedImage {
-                        pixels_bgra8: pixels,
-                        width,
-                        height,
-                    },
-                    &annotations,
-                    output_path,
-                    &invalid_format_error,
-                )
+                cx.background_executor()
+                    .spawn(async move {
+                        let metadata = read_export_metadata_from_path(&source_path);
+                        let image = resolve_annotation_export_image(
+                            &prepared,
+                            &source_path,
+                            expected_dimensions,
+                            rotation,
+                            &pixels_unavailable_error,
+                        )?;
+                        export_annotations(
+                            image,
+                            &annotations,
+                            output_path,
+                            &metadata,
+                            &invalid_format_error,
+                        )
+                    })
+                    .await
             } else {
                 Ok(None)
             };
@@ -103,11 +143,11 @@ impl LumiaApp {
                 }
                 match result {
                     Ok(Some(path)) => {
-                        this.plugins.feedback =
-                            Some(format!("{exported_label} {}", path.display()));
+                        this.plugins
+                            .set_feedback_ok(format!("{exported_label} {}", path.display()));
                     }
                     Ok(None) => {}
-                    Err(error) => this.plugins.feedback = Some(error),
+                    Err(error) => this.plugins.set_feedback_error(error),
                 }
                 cx.notify();
             });
@@ -116,21 +156,54 @@ impl LumiaApp {
     }
 }
 
+fn resolve_annotation_export_image(
+    prepared: &PreparedImage,
+    source_path: &Path,
+    expected_dimensions: (u32, u32),
+    rotation: u8,
+    pixels_unavailable_error: &str,
+) -> Result<DecodedImage, String> {
+    if prepared.dimensions() == expected_dimensions {
+        let pixels = prepared
+            .pixels_bgra8()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| pixels_unavailable_error.to_string())?;
+        return Ok(DecodedImage {
+            pixels_bgra8: pixels,
+            width: expected_dimensions.0,
+            height: expected_dimensions.1,
+        });
+    }
+    let decoded = load_decoded_image_from_path_with_policy(
+        source_path,
+        DecodePolicy::default(),
+        &DecodeCancellation::default(),
+    )
+    .map_err(|error| error.to_string())?;
+    if rotation.is_multiple_of(4) {
+        Ok(decoded)
+    } else {
+        rotate_decoded_image(&decoded, rotation).map_err(|error| error.to_string())
+    }
+}
+
 fn export_annotations(
     mut image: DecodedImage,
     annotations: &[Annotation],
     output_path: PathBuf,
+    metadata: &ExportMetadata,
     invalid_format_error: &str,
 ) -> Result<Option<PathBuf>, String> {
-    for annotation in annotations {
-        draw_annotation(&mut image, annotation);
-    }
     let format = output_path
         .extension()
         .and_then(|extension| extension.to_str())
         .and_then(ImageExportFormat::from_extension)
         .ok_or_else(|| invalid_format_error.to_string())?;
-    export_decoded_image(&image, &output_path, format).map_err(|error| error.to_string())?;
+    for annotation in annotations {
+        draw_annotation(&mut image, annotation);
+    }
+    export_decoded_image_with_metadata(&image, &output_path, format, metadata)
+        .map_err(|error| error.to_string())?;
     Ok(Some(output_path))
 }
 
@@ -185,6 +258,7 @@ fn draw_annotation(image: &mut DecodedImage, annotation: &Annotation) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_rectangle(
     image: &mut DecodedImage,
     x: f32,
@@ -227,8 +301,8 @@ fn draw_step(
     let max_x = (x + radius).ceil().min(image.width as f32) as u32;
     let min_y = (y - radius).floor().max(0.0) as u32;
     let max_y = (y + radius).ceil().min(image.height as f32) as u32;
-    for py in min_y..=max_y {
-        for px in min_x..=max_x {
+    for py in min_y..max_y {
+        for px in min_x..max_x {
             let dx = px as f32 - x;
             let dy = py as f32 - y;
             if dx * dx + dy * dy <= radius * radius {
@@ -251,7 +325,19 @@ fn draw_step(
 }
 
 fn blend_bgra(pixels: &mut [u8], width: u32, x: u32, y: u32, color: u32, opacity: f32) {
-    let offset = (y as usize * width as usize + x as usize) * 4;
+    if x >= width {
+        return;
+    }
+    let Some(offset) = (y as usize)
+        .checked_mul(width as usize)
+        .and_then(|row| row.checked_add(x as usize))
+        .and_then(|idx| idx.checked_mul(4))
+    else {
+        return;
+    };
+    if offset + 3 >= pixels.len() {
+        return;
+    }
     let alpha = opacity.clamp(0.0, 1.0);
     let destination_alpha = pixels[offset + 3] as f32 / 255.0;
     let output_alpha = alpha + destination_alpha * (1.0 - alpha);
@@ -324,6 +410,31 @@ mod tests {
             (0..100).any(|y| (0..100).any(|x| white_blue_at(x, y) > 0)),
             "the white number glyphs should add ink"
         );
+    }
+
+    #[test]
+    fn step_badge_on_image_corners_never_panics_out_of_bounds() {
+        let mut image = transparent_image(32, 32);
+        draw_step(&mut image, 1, 0.0, 0.0, 24.0, 0xff0000, 1.0);
+        draw_step(&mut image, 2, 31.0, 31.0, 24.0, 0x00ff00, 1.0);
+        draw_step(&mut image, 3, 32.0, 32.0, 24.0, 0x0000ff, 1.0);
+        assert!(
+            image.pixels_bgra8[2] > 0,
+            "top-left pixel should be blended"
+        );
+        let last = (31 * 32 + 31) * 4;
+        assert!(
+            image.pixels_bgra8[last + 1] > 0 || image.pixels_bgra8[last] > 0,
+            "bottom-right pixel should be blended"
+        );
+    }
+
+    #[test]
+    fn blend_bgra_ignores_out_of_bounds_coordinates() {
+        let mut pixels = vec![0u8; 4];
+        blend_bgra(&mut pixels, 1, 1, 0, 0xff0000, 1.0);
+        blend_bgra(&mut pixels, 1, 0, 1, 0xff0000, 1.0);
+        assert_eq!(pixels, [0, 0, 0, 0]);
     }
 
     #[test]

@@ -1,17 +1,15 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use gpui_kit::{Context, Window};
 use lumia_core::{FolderNavigation, ImageDocument};
 
 use crate::app::LumiaApp;
 use crate::image_decode_policy::should_use_large_image_decode;
-use crate::large_image::large_image_cache_dir;
-use crate::load_state::PreparedImage;
 use crate::professional_decode::is_professional_path;
-use crate::util::{format_large_image_error, format_load_error};
+use crate::util::{format_load_error, is_svg_path};
 
-const LARGE_IMAGE_PREVIEW_EDGE: u32 = 2048;
+#[path = "image_loading_decode.rs"]
+mod decode;
 
 impl LumiaApp {
     pub(crate) fn load_image(
@@ -23,7 +21,7 @@ impl LumiaApp {
         self.close_plugin_session(cx);
         self.close_edit_session(false, cx);
         self.cancel_preview_preloads();
-        let cached_preview = self.lookup_cached_preview(&path, cx);
+        let cached_preview = self.lookup_cached_preview(&path, window.as_deref_mut(), cx);
         let generation = self.loads.begin_current_load();
         self.large_image.reset();
         let retired_tiles = self.large_image.drain_retired_tiles().collect::<Vec<_>>();
@@ -63,12 +61,12 @@ impl LumiaApp {
             }
             self.large_image
                 .begin(path.clone(), generation, cancellation);
-            self.install_current_image(generation, cached.image());
+            self.install_current_image(generation, cached.image(), window.as_deref_mut(), cx);
             self.large_image.mark_preview_ready(generation);
             self.loads.finish_decode(generation);
             self.ui.error_message = None;
             self.start_exif_metadata_load(path.clone(), generation, cx);
-            self.release_retired_images(window.as_deref_mut(), cx);
+            self.release_retired_images(window, cx);
             if needs_catalog_scan {
                 self.start_navigation_scan(path, generation, cx);
             } else {
@@ -78,13 +76,15 @@ impl LumiaApp {
             return;
         }
 
+        let skip_core_exif = is_professional_path(&path) || is_svg_path(&path);
         cx.spawn(async move |this, cx| {
             let probe_task = cx
                 .background_executor()
                 .spawn(async move { ImageDocument::probe_layout_from_path(&probe_path) });
-            let exif_task = cx
-                .background_executor()
-                .spawn(async move { ImageDocument::read_exif_metadata(&exif_path) });
+            let exif_task = (!skip_core_exif).then(|| {
+                cx.background_executor()
+                    .spawn(async move { ImageDocument::read_exif_metadata(&exif_path) })
+            });
             let catalog_task = needs_catalog_scan.then(|| {
                 cx.background_executor()
                     .spawn(async move { FolderNavigation::scan(&catalog_path) })
@@ -102,7 +102,7 @@ impl LumiaApp {
                         Ok(probe) => probe,
                         Err(error) => {
                             this.loads.finish_decode(generation);
-                            this.clear_displayed_images();
+                            this.clear_displayed_images(None, cx);
                             this.release_retired_images(None, cx);
                             this.ui.error_message = Some(format_load_error(&error));
                             cx.notify();
@@ -173,11 +173,11 @@ impl LumiaApp {
                             cancellation.clone(),
                             cx,
                         );
-                    } else if is_svg(&path) {
+                    } else if is_svg_path(&path) {
                         this.loads.finish_decode(generation);
                         // SVG is rendered directly from its path, so retire any
                         // raster image left over from the previous document.
-                        this.clear_displayed_images();
+                        this.clear_displayed_images(None, cx);
                         this.release_retired_images(None, cx);
                         this.ui.error_message = None;
                     } else {
@@ -196,10 +196,12 @@ impl LumiaApp {
             if should_continue {
                 let metadata_path = path.clone();
                 let exif_update = async {
-                    let exif = exif_task.await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.install_exif_metadata(generation, &metadata_path, exif, cx);
-                    });
+                    if let Some(exif_task) = exif_task {
+                        let exif = exif_task.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.install_exif_metadata(generation, &metadata_path, exif, cx);
+                        });
+                    }
                 };
                 let catalog = match catalog_task {
                     Some(catalog_task) => {
@@ -258,215 +260,6 @@ impl LumiaApp {
             cx.drop_image(image.render_image(), current_window.as_deref_mut());
         }
     }
-
-    fn start_current_large_image_decode(
-        &mut self,
-        path: PathBuf,
-        generation: u64,
-        cancellation: lumia_core::DecodeCancellation,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn(async move |this, cx| {
-            let preview_path = path.clone();
-            let preview_cache = large_image_cache_dir();
-            let preview_cancellation = cancellation.clone();
-            let preview = cx
-                .background_executor()
-                .spawn(async move {
-                    lumia_core::decode_large_image_preview(
-                        &preview_path,
-                        LARGE_IMAGE_PREVIEW_EDGE,
-                        LARGE_IMAGE_PREVIEW_EDGE,
-                        &preview_cache,
-                        &preview_cancellation,
-                    )
-                    .map(PreparedImage::from_decoded)
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if !this.loads.is_current(generation)
-                    || !this.large_image.matches(generation, &path)
-                {
-                    return;
-                }
-                match preview {
-                    Ok(preview) => {
-                        let cached_image = preview.clone();
-                        let cached_metadata = this
-                            .viewer
-                            .document()
-                            .and_then(|document| document.metadata.clone());
-                        let cached_file = this.loads.file_metadata().cloned();
-                        this.install_current_image(generation, preview);
-                        this.release_retired_images(None, cx);
-                        if let (Some(metadata), Some(file)) = (cached_metadata, cached_file) {
-                            this.store_cached_preview(
-                                path.clone(),
-                                cached_image,
-                                metadata,
-                                file,
-                                cx,
-                            );
-                        }
-                        this.large_image.mark_preview_ready(generation);
-                        this.loads.finish_decode(generation);
-                        this.ui.error_message = None;
-                        this.schedule_adjacent_preloads(cx);
-                        cx.notify();
-                    }
-                    Err(_error) if cancellation.is_cancelled() => {}
-                    Err(error) => {
-                        this.clear_displayed_images();
-                        this.release_retired_images(None, cx);
-                        this.loads.finish_decode(generation);
-                        this.ui.error_message =
-                            Some(format_large_image_error(this.settings.language, &error));
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn start_large_image_raster_build(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.image_path().map(Path::to_path_buf) else {
-            self.large_image.finish_raster_build();
-            return;
-        };
-        let generation = self.large_image.generation();
-        let Some(cancellation) = self.large_image.cancellation() else {
-            self.large_image.finish_raster_build();
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            let raster_path = path.clone();
-            let raster_cache = large_image_cache_dir();
-            let raster_cancellation = cancellation.clone();
-            let raster = cx
-                .background_executor()
-                .spawn(async move {
-                    lumia_core::build_large_image_raster(
-                        &raster_path,
-                        &raster_cache,
-                        &raster_cancellation,
-                    )
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if !this.large_image.matches(generation, &path) {
-                    return;
-                }
-                match raster {
-                    Ok(raster) => {
-                        this.large_image.install_raster(generation, raster);
-                        this.start_large_image_tile_jobs(cx);
-                    }
-                    Err(_error) if cancellation.is_cancelled() => {
-                        this.large_image.finish_raster_build();
-                    }
-                    Err(error) => {
-                        this.large_image.finish_raster_build();
-                        this.large_image.record_detail_error(
-                            generation,
-                            format_large_image_error(this.settings.language, &error),
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn start_current_decode(
-        &mut self,
-        path: PathBuf,
-        generation: u64,
-        heif_bytes: Option<Vec<u8>>,
-        allow_full_decode: bool,
-        cancellation: lumia_core::DecodeCancellation,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(heif_bytes) = heif_bytes else {
-            self.loads.finish_decode(generation);
-            self.ui.error_message = Some("HEIF image bytes are unavailable".into());
-            cx.notify();
-            return;
-        };
-        let heif_bytes = Arc::new(heif_bytes);
-        cx.spawn(async move |this, cx| {
-            let preview_bytes = heif_bytes.clone();
-            let preview = cx
-                .background_executor()
-                .spawn(async move {
-                    lumia_core::decode_heic_thumbnail(&preview_bytes)
-                        .ok()
-                        .flatten()
-                        .map(PreparedImage::from_decoded)
-                })
-                .await;
-
-            let should_continue = this
-                .update(cx, |this, cx| {
-                    if !this.loads.is_current(generation)
-                        || this.image_path() != Some(path.as_path())
-                    {
-                        return false;
-                    }
-                    if let Some(preview) = preview {
-                        this.install_current_image(generation, preview);
-                        this.release_retired_images(None, cx);
-                        if this.viewer.rotation_quarter_turns() != 0 {
-                            this.rebuild_rotated_image(None, cx);
-                        }
-                        cx.notify();
-                    }
-                    if !allow_full_decode {
-                        this.loads.finish_decode(generation);
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !should_continue || !allow_full_decode {
-                return;
-            }
-
-            let decode_cancellation = cancellation.clone();
-            let full_image = cx
-                .background_executor()
-                .spawn(async move {
-                    lumia_core::decode_heic_with_cancellation(&heif_bytes, &decode_cancellation)
-                        .map(PreparedImage::from_decoded)
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if !this.loads.finish_decode(generation)
-                    || this.image_path() != Some(path.as_path())
-                {
-                    return;
-                }
-                match full_image {
-                    Ok(image) => {
-                        this.install_current_image(generation, image);
-                        this.release_retired_images(None, cx);
-                        this.ui.error_message = None;
-                        if this.viewer.rotation_quarter_turns() != 0 {
-                            this.rebuild_rotated_image(None, cx);
-                        }
-                    }
-                    Err(_error) if cancellation.is_cancelled() => return,
-                    Err(error) => {
-                        this.ui.error_message = Some(format_load_error(&error));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
 }
 
 fn is_heif(path: &Path) -> bool {
@@ -477,20 +270,14 @@ fn is_heif(path: &Path) -> bool {
         })
 }
 
-fn is_svg(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn svg_paths_bypass_raster_decode_case_insensitively() {
-        assert!(is_svg(Path::new("vector.svg")));
-        assert!(is_svg(Path::new("vector.SVG")));
-        assert!(!is_svg(Path::new("vector.png")));
+        assert!(is_svg_path(Path::new("vector.svg")));
+        assert!(is_svg_path(Path::new("vector.SVG")));
+        assert!(!is_svg_path(Path::new("vector.png")));
     }
 }

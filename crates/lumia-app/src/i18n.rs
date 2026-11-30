@@ -163,6 +163,7 @@ pub(crate) enum TextKey {
     ReleaseNotes,
     OpenReleasesPage,
     CheckUpdatesOnStartup,
+    LoadCommunityIndexOnStartup,
     DownloadAndInstall,
     SkipUpdate,
     InstallingUpdate,

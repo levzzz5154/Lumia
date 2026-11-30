@@ -2,13 +2,13 @@ use std::path::Path;
 
 use gpui_kit::Context;
 use lumia_core::{
-    apply_image_edit, export_decoded_image, load_decoded_image_from_path_with_policy,
-    rotate_decoded_image, DecodeCancellation, DecodePolicy, ImageEditOperation, ImageEditPolicy,
-    ImageExportFormat,
+    apply_image_edit, export_decoded_image_with_metadata, load_decoded_image_from_path_with_policy,
+    read_export_metadata_from_path, rotate_decoded_image, DecodeCancellation, DecodePolicy,
+    ImageEditOperation, ImageEditPolicy, ImageExportFormat,
 };
 
 use crate::app::LumiaApp;
-use crate::editing::EditMode;
+use crate::editing::{validate_resize_values, EditMode, ResizeValidation};
 
 impl LumiaApp {
     pub(crate) fn export_edit_copy(&mut self, cx: &mut Context<Self>) {
@@ -24,18 +24,24 @@ impl LumiaApp {
         let operation = match mode {
             EditMode::Crop => ImageEditOperation::Crop(self.editing.crop_rect),
             EditMode::Resize => {
-                let Some((width, height)) = self.current_resize_values(cx) else {
-                    self.editing.feedback = Some(Err("Invalid output dimensions".into()));
-                    cx.notify();
-                    return;
-                };
-                if !self.resize_is_valid(cx) {
-                    self.editing.feedback =
-                        Some(Err("Output image exceeds the 96 MiB limit".into()));
-                    cx.notify();
-                    return;
+                let values = self.current_resize_values(cx);
+                match validate_resize_values(values) {
+                    ResizeValidation::Valid => {
+                        let (width, height) = values.expect("validated non-empty resize values");
+                        ImageEditOperation::Resize { width, height }
+                    }
+                    ResizeValidation::InvalidDimensions => {
+                        self.editing.feedback = Some(Err("Invalid output dimensions".into()));
+                        cx.notify();
+                        return;
+                    }
+                    ResizeValidation::ExceedsLimit => {
+                        self.editing.feedback =
+                            Some(Err("Output image exceeds the 96 MiB limit".into()));
+                        cx.notify();
+                        return;
+                    }
                 }
-                ImageEditOperation::Resize { width, height }
             }
         };
         let rotation = self.editing.rotation_quarter_turns;
@@ -84,19 +90,32 @@ impl LumiaApp {
                     let task_output = output_path.clone();
                     cx.background_executor()
                         .spawn(async move {
+                            let metadata = read_export_metadata_from_path(&task_source);
                             let decoded = load_decoded_image_from_path_with_policy(
                                 &task_source,
                                 DecodePolicy::default(),
                                 &DecodeCancellation::default(),
                             )
                             .map_err(|error| error.to_string())?;
-                            let rotated = rotate_decoded_image(&decoded, rotation)
-                                .map_err(|error| error.to_string())?;
-                            let edited =
-                                apply_image_edit(&rotated, operation, ImageEditPolicy::default())
+                            let oriented = if rotation.is_multiple_of(4) {
+                                decoded
+                            } else {
+                                let rotated = rotate_decoded_image(&decoded, rotation)
                                     .map_err(|error| error.to_string())?;
-                            export_decoded_image(&edited, &task_output, format)
-                                .map_err(|error| error.to_string())?;
+                                drop(decoded);
+                                rotated
+                            };
+                            let edited =
+                                apply_image_edit(&oriented, operation, ImageEditPolicy::default())
+                                    .map_err(|error| error.to_string())?;
+                            drop(oriented);
+                            export_decoded_image_with_metadata(
+                                &edited,
+                                &task_output,
+                                format,
+                                &metadata,
+                            )
+                            .map_err(|error| error.to_string())?;
                             Ok::<_, String>(task_output)
                         })
                         .await
@@ -106,6 +125,9 @@ impl LumiaApp {
             let _ = this.update(cx, |this, cx| {
                 if this.editing.generation == generation {
                     this.editing.exporting = false;
+                    if result.is_ok() {
+                        this.editing.dirty = false;
+                    }
                     this.editing.feedback = Some(result);
                     cx.notify();
                 }
@@ -147,6 +169,30 @@ mod tests {
         assert_eq!(
             default_export_name(Path::new("photo.tiff"), EditMode::Resize, "png"),
             "photo-resized.png"
+        );
+    }
+
+    #[test]
+    fn resize_validation_distinguishes_zero_dimensions_from_memory_limit() {
+        assert_eq!(
+            validate_resize_values(None),
+            ResizeValidation::InvalidDimensions
+        );
+        assert_eq!(
+            validate_resize_values(Some((0, 100))),
+            ResizeValidation::InvalidDimensions
+        );
+        assert_eq!(
+            validate_resize_values(Some((100, 0))),
+            ResizeValidation::InvalidDimensions
+        );
+        assert_eq!(
+            validate_resize_values(Some((1920, 1080))),
+            ResizeValidation::Valid
+        );
+        assert_eq!(
+            validate_resize_values(Some((10_000, 10_000))),
+            ResizeValidation::ExceedsLimit
         );
     }
 }

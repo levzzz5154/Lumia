@@ -9,6 +9,7 @@ fn key(path: &str, size: u32) -> ResampleKey {
         height: size,
         region: None,
         source_dimensions: None,
+        rotation_quarter_turns: 0,
         pixels: None,
     }
 }
@@ -113,11 +114,16 @@ fn mks_job_resamples_visible_region_above_old_full_image_limit() {
         height: 100_000,
         region: Some(lumia_core::ImagePixelRect::new(50_000, 50_000, 64, 48)),
         source_dimensions: Some((2, 2)),
+        rotation_quarter_turns: 0,
         pixels: None,
     };
-    let output = run_resample_job(ResampleSource::Bitmap(input.render_image()), &key)
-        .unwrap()
-        .unwrap();
+    let output = run_resample_job(
+        ResampleSource::Bitmap(input.render_image()),
+        &key,
+        &DecodeCancellation::default(),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(output.dimensions(), (64, 48));
     assert!(output
         .render_image()
@@ -154,4 +160,103 @@ fn latest_region_survives_pan_and_zoom_but_not_a_document_change() {
             ..region_key(5, 100)
         })
         .is_none());
+}
+
+#[test]
+fn resample_key_differentiates_rotation_for_square_images_and_180_turns() {
+    let mut preview = ResamplePreview::default();
+    let upright = ResampleKey {
+        filter: ResampleFilter::MagicKernelSharp,
+        region: Some(lumia_core::ImagePixelRect::new(0, 0, 50, 50)),
+        source_dimensions: Some((100, 100)),
+        rotation_quarter_turns: 0,
+        ..key("square.png", 50)
+    };
+    finish(&mut preview, upright.clone());
+    assert!(preview.ready(&upright).is_some());
+
+    for turns in [1, 2, 3] {
+        let rotated = ResampleKey {
+            rotation_quarter_turns: turns,
+            ..upright.clone()
+        };
+        assert_ne!(upright, rotated);
+        assert!(preview.ready(&rotated).is_none());
+        assert!(preview.latest_region(&rotated).is_none());
+        assert!(preview
+            .latest_for_rotation(Path::new("square.png"), turns)
+            .is_none());
+    }
+    assert!(preview
+        .latest_for_rotation(Path::new("square.png"), 0)
+        .is_some());
+    assert!(preview.invalidate().is_some());
+    assert!(preview.invalidate().is_none());
+}
+
+#[test]
+fn cpu_region_fallback_honors_non_mks_filters_and_cancellation() {
+    // 2x2 checkerboard: nearest neighbor preserves crisp edges without MKS ringing.
+    let input = PreparedImage::from_decoded(DecodedImage {
+        pixels_bgra8: vec![
+            0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+        ],
+        width: 2,
+        height: 2,
+    });
+    let region = lumia_core::ImagePixelRect::new(0, 0, 8, 8);
+    let nearest_key = ResampleKey {
+        path: "check.png".into(),
+        filter: ResampleFilter::NearestNeighbor,
+        width: 8,
+        height: 8,
+        region: Some(region),
+        source_dimensions: Some((2, 2)),
+        rotation_quarter_turns: 0,
+        pixels: None,
+    };
+    let nearest = run_resample_job(
+        ResampleSource::Bitmap(input.render_image()),
+        &nearest_key,
+        &DecodeCancellation::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let bytes = nearest.pixels_bgra8().unwrap();
+    // Every pixel in nearest neighbor output must be pure black or pure white.
+    assert!(bytes
+        .chunks_exact(4)
+        .all(|p| p == [0, 0, 0, 255] || p == [255, 255, 255, 255]));
+
+    // Bilinear & Lanczos produce smooth intermediate values, not pure binary.
+    for filter in [ResampleFilter::Bilinear, ResampleFilter::Lanczos] {
+        let k = ResampleKey {
+            filter,
+            ..nearest_key.clone()
+        };
+        let out = run_resample_job(
+            ResampleSource::Bitmap(input.render_image()),
+            &k,
+            &DecodeCancellation::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.dimensions(), (8, 8));
+        assert!(out
+            .pixels_bgra8()
+            .unwrap()
+            .chunks_exact(4)
+            .any(|p| p[0] > 0 && p[0] < 255));
+    }
+
+    let cancel = DecodeCancellation::default();
+    cancel.cancel();
+    assert!(matches!(
+        run_resample_job(
+            ResampleSource::Bitmap(input.render_image()),
+            &nearest_key,
+            &cancel
+        ),
+        Err(ImageLoadError::Cancelled)
+    ));
 }

@@ -153,14 +153,21 @@ impl LumiaApp {
                         },
                     ))
                     .children((!comparing).then(|| self.render_status_text(file_size, palette)))
-                    .child(self.render_dimensions_button(dimensions, has_image, palette, cx))
-                    .when(self.current_gps_coordinates().is_some(), |controls| {
-                        controls.child(self.render_status_location_button(
-                            viewer_enabled,
-                            palette,
-                            cx,
-                        ))
-                    })
+                    .children(
+                        (!comparing).then(|| {
+                            self.render_dimensions_button(dimensions, has_image, palette, cx)
+                        }),
+                    )
+                    .when(
+                        !comparing && self.current_gps_coordinates().is_some(),
+                        |controls| {
+                            controls.child(self.render_status_location_button(
+                                viewer_enabled,
+                                palette,
+                                cx,
+                            ))
+                        },
+                    )
                     .when(!comparing && self.has_comfy_workflow(), |controls| {
                         controls.child(self.render_status_comfy_button(palette, cx))
                     })
@@ -175,7 +182,7 @@ impl LumiaApp {
                     .gap_1()
                     .child(self.render_status_icon_button(
                         "status-fit-toggle",
-                        if self.viewer.viewport().fit_mode == FitMode::FitToWindow {
+                        if self.active_target_viewport().fit_mode == FitMode::FitToWindow {
                             Icon::default().path("custom/fit-to-window.svg")
                         } else {
                             Icon::default().path("custom/actual-size.svg")

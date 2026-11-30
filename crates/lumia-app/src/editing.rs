@@ -34,12 +34,24 @@ impl CropAspect {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CropDragKind {
-    Move,
+pub(crate) enum CropCorner {
     TopLeft,
     TopRight,
     BottomLeft,
     BottomRight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CropDragKind {
+    Move,
+    Resize(CropCorner),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResizeValidation {
+    Valid,
+    InvalidDimensions,
+    ExceedsLimit,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +77,7 @@ pub(crate) struct EditState {
     pub(crate) resize_width: u32,
     pub(crate) resize_height: u32,
     pub(crate) lock_aspect: bool,
+    pub(crate) dirty: bool,
     pub(crate) width_input: Option<Entity<InputState>>,
     pub(crate) height_input: Option<Entity<InputState>>,
     pub(crate) input_subscriptions: Vec<Subscription>,
@@ -89,6 +102,7 @@ impl Default for EditState {
             resize_width: 0,
             resize_height: 0,
             lock_aspect: true,
+            dirty: false,
             width_input: None,
             height_input: None,
             input_subscriptions: Vec::new(),
@@ -102,36 +116,39 @@ impl Default for EditState {
 
 impl LumiaApp {
     pub(crate) fn editing_unavailable_reason(&self) -> Option<&'static str> {
+        if self.comparison_active() {
+            return Some("comparison");
+        }
         let Some(path) = self.image_path() else {
             return Some("no-image");
         };
         let extension = path
             .extension()
             .and_then(|extension| extension.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if matches!(extension.as_str(), "gif" | "svg" | "psd" | "psb")
-            || lumia_core::is_raw_image_extension(&extension)
-        {
+            .unwrap_or_default();
+        if !lumia_core::is_built_in_editable_extension(extension) {
             return Some("format");
         }
-        if self.large_image.is_active(path) {
-            return Some("large");
+        if self.loads.is_animated() {
+            return Some("animated");
         }
         if self.loads.is_decoding() {
             return Some("loading");
         }
-        let Some(expected) = self.viewer.display_dimensions() else {
+        let Some((width, height)) = self.viewer.display_dimensions() else {
             return Some("preview");
         };
-        let Some(actual) = self
-            .loads
+        let source_bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .unwrap_or(u64::MAX);
+        if source_bytes > ImageEditPolicy::default().max_output_bytes {
+            return Some("large");
+        }
+        self.loads
             .display_image(self.viewer.rotation_quarter_turns())
-            .map(|image| image.dimensions())
-        else {
-            return Some("preview");
-        };
-        (actual != expected).then_some("preview")
+            .is_none()
+            .then_some("preview")
     }
 
     pub(crate) fn can_edit_current_image(&self) -> bool {
@@ -160,6 +177,8 @@ impl LumiaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_comparison_with_window(Some(window), cx);
+        self.comfy.close_panel();
         self.close_plugin_session(cx);
         let Some((width, height)) = self.viewer.display_dimensions() else {
             return;
@@ -180,6 +199,7 @@ impl LumiaApp {
         self.editing.resize_width = width;
         self.editing.resize_height = height;
         self.editing.lock_aspect = true;
+        self.editing.dirty = false;
         self.editing.saved_viewport = Some(saved_viewport);
         self.editing.exporting = false;
         self.editing.feedback = None;
@@ -228,19 +248,31 @@ impl LumiaApp {
         if !matches!(event, InputEvent::Change) {
             return;
         }
-        let Ok(value) = input.read(cx).value().parse::<u32>() else {
-            cx.notify();
-            return;
-        };
-        if value == 0 {
-            cx.notify();
-            return;
-        }
         let is_width = self
             .editing
             .width_input
             .as_ref()
             .is_some_and(|width| width == input);
+        let raw = input.read(cx).value().trim().to_string();
+        let Ok(value) = raw.parse::<u32>() else {
+            self.editing.dirty = true;
+            cx.notify();
+            return;
+        };
+        if value == 0 {
+            self.editing.dirty = true;
+            cx.notify();
+            return;
+        }
+        let unchanged = if is_width {
+            value == self.editing.resize_width
+        } else {
+            value == self.editing.resize_height
+        };
+        if unchanged {
+            cx.notify();
+            return;
+        }
         if is_width {
             self.editing.resize_width = value;
             if self.editing.lock_aspect {
@@ -266,6 +298,7 @@ impl LumiaApp {
                 }
             }
         }
+        self.editing.dirty = true;
         self.editing.feedback = None;
         cx.notify();
     }
@@ -289,6 +322,7 @@ impl LumiaApp {
                 });
             }
         }
+        self.editing.dirty = true;
         self.editing.feedback = None;
         cx.notify();
     }
@@ -297,6 +331,7 @@ impl LumiaApp {
         self.editing.resize_width = self.editing.source_width;
         self.editing.resize_height = self.editing.source_height;
         self.editing.lock_aspect = true;
+        self.editing.dirty = false;
         if let Some(input) = self.editing.width_input.clone() {
             let value = self.editing.resize_width.to_string();
             input.update(cx, |state, cx| state.set_value(value, window, cx));
@@ -310,6 +345,7 @@ impl LumiaApp {
     }
 
     pub(crate) fn select_crop_aspect(&mut self, aspect: CropAspect, cx: &mut Context<Self>) {
+        let changed = self.editing.crop_aspect != aspect;
         self.editing.crop_aspect = aspect;
         if let Some(ratio) = aspect.ratio(self.editing.source_width, self.editing.source_height) {
             self.editing.crop_rect = fitted_aspect_rect(
@@ -319,6 +355,9 @@ impl LumiaApp {
                 ratio,
             );
         }
+        if changed {
+            self.editing.dirty = true;
+        }
         self.editing.feedback = None;
         cx.notify();
     }
@@ -327,6 +366,7 @@ impl LumiaApp {
         self.editing.crop_rect =
             CropRect::new(0, 0, self.editing.source_width, self.editing.source_height);
         self.editing.crop_aspect = CropAspect::Free;
+        self.editing.dirty = false;
         self.editing.feedback = None;
         cx.notify();
     }
@@ -352,6 +392,7 @@ impl LumiaApp {
             .as_ref()?
             .read(cx)
             .value()
+            .trim()
             .parse()
             .ok()?;
         let height = self
@@ -360,14 +401,28 @@ impl LumiaApp {
             .as_ref()?
             .read(cx)
             .value()
+            .trim()
             .parse()
             .ok()?;
         Some((width, height))
     }
 
     pub(crate) fn resize_is_valid(&self, cx: &App) -> bool {
-        self.current_resize_values(cx)
-            .is_some_and(|(width, height)| valid_output_dimensions(width, height))
+        validate_resize_values(self.current_resize_values(cx)) == ResizeValidation::Valid
+    }
+}
+
+pub(crate) fn validate_resize_values(values: Option<(u32, u32)>) -> ResizeValidation {
+    let Some((width, height)) = values else {
+        return ResizeValidation::InvalidDimensions;
+    };
+    if width == 0 || height == 0 {
+        return ResizeValidation::InvalidDimensions;
+    }
+    if valid_output_dimensions(width, height) {
+        ResizeValidation::Valid
+    } else {
+        ResizeValidation::ExceedsLimit
     }
 }
 

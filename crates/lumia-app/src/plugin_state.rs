@@ -1,34 +1,37 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use gpui_kit::{Context, Window};
 use lumia_plugin_api::{
-    CanvasToolSettings, CanvasToolState, DocumentContext, PanelModel, PluginIcon, PluginManifest,
-    UiActivateParams, UiEventParams, UiSessionResult, UiUpdateResult, UiValue,
-};
-use lumia_plugin_host::{
-    validate_canvas_state, validate_panel_model, validate_ui_session, PluginProcess,
+    CanvasToolSettings, CanvasToolState, DocumentContext, PanelModel, PluginIcon, UiValue,
 };
 
+use lumia_plugin_host::PluginRegistry;
+
 use crate::app::LumiaApp;
-use crate::plugin_catalog::{InstalledPlugin, PluginRegistry};
+
+#[path = "plugin_worker.rs"]
+mod worker;
+
+pub(crate) use worker::PluginCommand;
+use worker::{
+    run_plugin_worker, shutdown_plugin_process, start_ui_session, PLUGIN_COMMAND_QUEUE_CAPACITY,
+};
 
 pub(crate) struct PluginUiState {
     pub(crate) registry: PluginRegistry,
     pub(crate) active: Option<ActivePluginSession>,
     pub(crate) feedback: Option<String>,
+    pub(crate) feedback_is_error: bool,
     pub(crate) generation: u64,
 }
 
 pub(crate) struct ActivePluginSession {
     pub(crate) plugin_id: String,
-    pub(crate) manifest: PluginManifest,
     pub(crate) session_id: String,
     pub(crate) panel: PanelModel,
     pub(crate) canvas: Option<CanvasToolState>,
-    pub(crate) process: Arc<Mutex<PluginProcess>>,
+    pub(crate) commands: async_channel::Sender<PluginCommand>,
     pub(crate) busy: bool,
 }
 
@@ -69,8 +72,24 @@ impl PluginUiState {
             registry: PluginRegistry::discover(),
             active: None,
             feedback: None,
+            feedback_is_error: false,
             generation: 0,
         }
+    }
+
+    pub(crate) fn clear_feedback(&mut self) {
+        self.feedback = None;
+        self.feedback_is_error = false;
+    }
+
+    pub(crate) fn set_feedback_ok(&mut self, message: impl Into<String>) {
+        self.feedback = Some(message.into());
+        self.feedback_is_error = false;
+    }
+
+    pub(crate) fn set_feedback_error(&mut self, message: impl Into<String>) {
+        self.feedback = Some(message.into());
+        self.feedback_is_error = true;
     }
 
     pub(crate) fn context_menu_items(
@@ -169,7 +188,7 @@ impl LumiaApp {
         &mut self,
         plugin_id: String,
         command_id: String,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.editing.mode.is_some() || self.ui.show_settings_panel {
@@ -200,12 +219,14 @@ impl LumiaApp {
             return;
         };
 
+        self.close_comparison_with_window(Some(window), cx);
+        self.comfy.close_panel();
         self.stop_slideshow(cx);
         self.close_plugin_session(cx);
         self.ui.context_menu_position = None;
         self.plugins.generation = self.plugins.generation.wrapping_add(1);
         let generation = self.plugins.generation;
-        self.plugins.feedback = None;
+        self.plugins.clear_feedback();
         let document = DocumentContext {
             document_id: self
                 .image_path()
@@ -223,16 +244,39 @@ impl LumiaApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.plugins.generation != generation {
+                    if let Ok(started) = result {
+                        let process = started.process;
+                        let session_id = started.session_id;
+                        cx.background_executor()
+                            .spawn(async move { shutdown_plugin_process(process, session_id) })
+                            .detach();
+                    }
                     return;
                 }
                 match result {
-                    Ok(active) => {
-                        this.plugins.active = Some(active);
+                    Ok(started) => {
+                        let (cmd_tx, cmd_rx) =
+                            async_channel::bounded::<PluginCommand>(PLUGIN_COMMAND_QUEUE_CAPACITY);
+                        let process = started.process;
+                        let manifest = started.manifest;
+                        cx.background_executor()
+                            .spawn(
+                                async move { run_plugin_worker(process, manifest, cmd_rx).await },
+                            )
+                            .detach();
+                        this.plugins.active = Some(ActivePluginSession {
+                            plugin_id: started.plugin_id,
+                            session_id: started.session_id,
+                            panel: started.panel,
+                            canvas: started.canvas,
+                            commands: cmd_tx,
+                            busy: false,
+                        });
                         this.annotations.reset();
                         this.clear_transient_annotation_ui(cx);
                     }
                     Err(error) => {
-                        this.plugins.feedback = Some(format!("{error:#}"));
+                        this.plugins.set_feedback_error(format!("{error:#}"));
                     }
                 }
                 cx.notify();
@@ -255,38 +299,27 @@ impl LumiaApp {
         }
         active.busy = true;
         let session_id = active.session_id.clone();
-        let process = Arc::clone(&active.process);
+        let commands = active.commands.clone();
         let plugin_id = active.plugin_id.clone();
-        let manifest = active.manifest.clone();
         let generation = self.plugins.generation;
+        let (reply_tx, reply_rx) = async_channel::bounded(1);
 
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut process = process
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("plugin process lock is poisoned"))?;
-                    let update = process
-                        .request_with_timeout::<_, UiUpdateResult>(
-                            "ui.event",
-                            UiEventParams {
-                                session_id,
-                                control_id,
-                                value,
-                            },
-                            Duration::from_secs(5),
-                        )
-                        .map_err(anyhow::Error::from)?;
-                    if let Err(error) = validate_panel_model(&manifest, &update.panel)
-                        .and_then(|_| validate_canvas_state(&manifest, update.canvas.as_ref()))
-                    {
-                        process.terminate();
-                        return Err(error.into());
-                    }
-                    Ok::<UiUpdateResult, anyhow::Error>(update)
+            let send_result = commands
+                .send(PluginCommand::UiEvent {
+                    session_id,
+                    control_id,
+                    value,
+                    reply: reply_tx,
                 })
                 .await;
+            let result = match send_result {
+                Ok(()) => reply_rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("plugin session ended"))),
+                Err(_) => Err(anyhow::anyhow!("plugin session is no longer running")),
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.plugins.generation != generation {
                     return;
@@ -315,8 +348,7 @@ impl LumiaApp {
                         }
                     }
                     Err(error) => {
-                        active.busy = true;
-                        this.plugins.feedback = Some(format!("{error:#}"));
+                        this.plugins.set_feedback_error(format!("{error:#}"));
                     }
                 }
                 cx.notify();
@@ -332,55 +364,22 @@ impl LumiaApp {
         };
         self.annotations.reset();
         self.clear_transient_annotation_ui(cx);
-        let process = active.process;
+        let commands = active.commands;
         let session_id = active.session_id;
-        cx.background_executor()
-            .spawn(async move {
-                if let Ok(mut process) = process.lock() {
-                    let _ = process.request_with_timeout::<_, lumia_plugin_api::EmptyResult>(
-                        "ui.close",
-                        lumia_plugin_api::UiCloseParams { session_id },
-                        Duration::from_secs(5),
-                    );
-                    let _ = process.request_with_timeout::<_, lumia_plugin_api::EmptyResult>(
-                        "plugin.shutdown",
-                        lumia_plugin_api::EmptyResult::default(),
-                        Duration::from_secs(5),
-                    );
-                }
+        if commands
+            .try_send(PluginCommand::Shutdown {
+                session_id: session_id.clone(),
             })
-            .detach();
+            .is_err()
+        {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = commands.send(PluginCommand::Shutdown { session_id }).await;
+                })
+                .detach();
+        }
         cx.notify();
     }
-}
-
-fn start_ui_session(
-    plugin: InstalledPlugin,
-    panel_id: String,
-    document: DocumentContext,
-) -> anyhow::Result<ActivePluginSession> {
-    let mut manifest: PluginManifest = plugin.manifest.clone();
-    manifest.entry = plugin.entry_path();
-    let mut process = PluginProcess::spawn(&manifest)?;
-    process.initialize_for(&manifest)?;
-    let session: UiSessionResult = process.request_with_timeout(
-        "ui.activate",
-        UiActivateParams {
-            contribution_id: panel_id.clone(),
-            document,
-        },
-        Duration::from_secs(5),
-    )?;
-    validate_ui_session(&manifest, &session)?;
-    Ok(ActivePluginSession {
-        plugin_id: manifest.id.clone(),
-        manifest,
-        session_id: session.session_id,
-        panel: session.panel,
-        canvas: session.canvas,
-        process: Arc::new(Mutex::new(process)),
-        busy: false,
-    })
 }
 
 fn document_id(path: &std::path::Path) -> String {
@@ -413,8 +412,27 @@ mod tests {
             registry: PluginRegistry::default(),
             active: None,
             feedback: None,
+            feedback_is_error: false,
             generation: 0,
         };
         assert!(state.context_menu_items("en", true, true).is_empty());
+    }
+
+    #[test]
+    fn plugin_feedback_distinguishes_success_and_error() {
+        let mut state = PluginUiState {
+            registry: PluginRegistry::default(),
+            active: None,
+            feedback: None,
+            feedback_is_error: false,
+            generation: 0,
+        };
+        state.set_feedback_ok("Exported to out.png");
+        assert_eq!(state.feedback.as_deref(), Some("Exported to out.png"));
+        assert!(!state.feedback_is_error);
+
+        state.set_feedback_error("Export failed");
+        assert_eq!(state.feedback.as_deref(), Some("Export failed"));
+        assert!(state.feedback_is_error);
     }
 }

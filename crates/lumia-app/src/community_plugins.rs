@@ -1,32 +1,37 @@
 //! Community plugin browser: state, index fetching/caching, search input, and
-//! download-then-install. The index data model and pure functions live in
-//! [`crate::community_index`]; this module holds the gpui-owned state and the
-//! I/O paths that need the app context.
+//! download-then-install. Pure index data/query logic lives in
+//! [`crate::community_index`]; this module holds gpui state and network/file I/O.
 
+use std::future::Future;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::{bail, ensure, Context as _};
+use futures::{io::AsyncReadExt as _, FutureExt as _};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::{AppContext, Context, Entity, Subscription, Window};
+use gpui_kit::{AppContext, BackgroundExecutor, Context, Entity, Subscription, Window};
+use http_client::{AsyncBody, HttpClient};
+use lumia_core::SettingsGroup;
 use semver::Version;
 use sha2::{Digest, Sha256};
 
 use crate::app::LumiaApp;
+pub(crate) use crate::community_index::CommunityAction;
 use crate::community_index::{
-    best_artifact_for_host, best_compatible_artifact_for_host, matches_query, parse_index,
-    CommunityIndex, CommunityPlugin,
+    best_compatible_artifact_for_host, community_action_for_plugin, incompatible_plugin_message,
+    load_cached_index, matches_query, parse_index, plugin_downloads_dir, save_cached_index,
+    validate_community_artifact_url, CommunityIndex, CommunityPlugin,
 };
 use crate::community_text::{tr_community, CommunityTextKey};
-use lumia_core::SettingsGroup;
+use crate::persistence::create_private_staging_file;
 
 const COMMUNITY_INDEX_URL: &str =
     "https://raw.githubusercontent.com/iFence/awesome-lumia-plugin/main/plugins.json";
-/// Cached copy of the index, stored under the per-user data directory so the
-/// community browser renders instantly while offline.
-const COMMUNITY_INDEX_FILE: &str = "community-plugins.json";
-const MAX_COMMUNITY_INDEX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_COMMUNITY_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PACKAGE_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,8 +41,9 @@ pub(crate) enum CommunityTab {
     Installed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) enum CommunityStatus {
+    #[default]
     Idle,
     Loading,
     Loaded,
@@ -47,12 +53,6 @@ pub(crate) enum CommunityStatus {
         total_bytes: Option<u64>,
     },
     Error(String),
-}
-
-impl Default for CommunityStatus {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 impl CommunityStatus {
@@ -66,16 +66,12 @@ impl CommunityStatus {
 
 #[derive(Default)]
 pub(crate) struct CommunityPluginsState {
-    /// Parsed index, shared so the background fetch can hand it off cheaply.
     pub(crate) index: Option<Arc<CommunityIndex>>,
     pub(crate) search_query: String,
     pub(crate) status: CommunityStatus,
     pub(crate) active_tab: CommunityTab,
-    /// Owned search-box input entity, created lazily while the Plugins group
-    /// is active so typing survives re-renders.
     pub(crate) search_input: Option<Entity<InputState>>,
     pub(crate) search_input_subscription: Option<Subscription>,
-    /// Guards against stale async index-fetch completions.
     pub(crate) generation: u64,
 }
 
@@ -91,59 +87,12 @@ impl CommunityPluginsState {
     }
 }
 
-/// Result of a community search, precomputed for the UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommunityAction {
-    /// Not shown / not installable on this host at this Lumia version.
-    Incompatible,
-    Install,
-    Update,
-    Installed,
-}
-
-/// Path of the cached index under the per-user data directory.
-fn community_index_cache_path() -> Option<PathBuf> {
-    let application_dir = if cfg!(target_os = "linux") {
-        "lumia"
-    } else {
-        "Lumia"
-    };
-    dirs::data_dir().map(|data_dir| data_dir.join(application_dir).join(COMMUNITY_INDEX_FILE))
-}
-
-fn load_cached_index() -> Option<Arc<CommunityIndex>> {
-    let bytes = community_index_cache_path().and_then(|path| std::fs::read(path).ok())?;
-    parse_index(&bytes).ok().map(Arc::new)
-}
-
-fn save_cached_index(index: &CommunityIndex) {
-    let Some(path) = community_index_cache_path() else {
-        return;
-    };
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let Ok(json) = serde_json::to_string_pretty(index) else {
-        return;
-    };
-    let temporary = path.with_extension("json.tmp");
-    if std::fs::write(&temporary, json).is_err() {
-        return;
-    }
-    let _ = std::fs::rename(temporary, path);
-}
-
 impl LumiaApp {
     fn community_browser_visible(&self) -> bool {
         self.ui.show_settings_panel
             && matches!(self.ui.active_settings_group, SettingsGroup::Plugins)
     }
 
-    /// Creates the search-box input while the community browser is visible,
-    /// drops it otherwise — mirroring `sync_annotation_text_input`.
     pub(crate) fn sync_community_search_input(
         &mut self,
         window: &mut Window,
@@ -182,13 +131,10 @@ impl LumiaApp {
         cx.notify();
     }
 
-    /// Fetches (and caches) the community index. `manual=true` surfaces errors;
-    /// the lazy startup load stays silent on failure, like `check_for_updates`.
     pub(crate) fn load_community_index(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.community_plugins.status.is_busy() {
             return;
         }
-        // Seed from cache first so the browser renders while offline.
         if self.community_plugins.index.is_none() {
             self.community_plugins.index = load_cached_index();
         }
@@ -196,29 +142,33 @@ impl LumiaApp {
         cx.notify();
 
         let client = crate::bootstrap::http_client(cx);
+        let bg = cx.background_executor().clone();
+        let task_bg = bg.clone();
         let handle = self.self_handle.clone();
+        let task = bg.spawn(async move {
+            let index = fetch_index(&client, &task_bg).await?;
+            save_cached_index(&index);
+            Ok::<_, anyhow::Error>(index)
+        });
         cx.spawn(async move |_this, cx| {
-            let result = fetch_index(&client).await;
+            let result = task.await;
             let _ = handle.update(cx, |this, cx| {
                 if !this.community_plugins.is_current(generation) {
                     return;
                 }
                 match result {
                     Ok(index) => {
-                        save_cached_index(&index);
                         this.community_plugins.index = Some(Arc::new(index));
                         this.community_plugins.status = CommunityStatus::Loaded;
                     }
                     Err(error) => {
-                        if manual {
-                            this.community_plugins.status =
-                                CommunityStatus::Error(format!("{error:#}"));
+                        this.community_plugins.status = if manual {
+                            CommunityStatus::Error(format!("{error:#}"))
                         } else if this.community_plugins.index.is_some() {
-                            // Keep showing the cached copy; the banner shows the cache hint.
-                            this.community_plugins.status = CommunityStatus::Loaded;
+                            CommunityStatus::Loaded
                         } else {
-                            this.community_plugins.status = CommunityStatus::Idle;
-                        }
+                            CommunityStatus::Idle
+                        };
                     }
                 }
                 cx.notify();
@@ -227,7 +177,6 @@ impl LumiaApp {
         .detach();
     }
 
-    /// Refreshes the community index on demand, surfacing errors.
     pub(crate) fn refresh_community_index(&mut self, cx: &mut Context<Self>) {
         self.load_community_index(true, cx);
     }
@@ -237,11 +186,10 @@ impl LumiaApp {
         cx.notify();
     }
 
-    /// Downloads the best compatible artifact for `plugin_id` into a temp file,
-    /// verifies its SHA-256, then hands it to the existing local-file install
-    /// pipeline (`inspect_plugin_package`) for signature + compatibility
-    /// verification and the user confirmation card.
     pub(crate) fn install_community_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        if self.community_plugins.status.is_busy() || self.plugin_management.status.is_busy() {
+            return;
+        }
         let Some(index) = self.community_plugins.index.clone() else {
             return;
         };
@@ -250,109 +198,66 @@ impl LumiaApp {
         };
         let current =
             Version::parse(env!("CARGO_PKG_VERSION")).expect("CARGO_PKG_VERSION is valid semver");
-        let Some((version, artifact)) = best_compatible_artifact_for_host(plugin, &current) else {
-            // Distinguish "no artifact for this platform" from "incompatible
-            // with this Lumia build" so the user gets an actionable message.
-            let message = if best_artifact_for_host(plugin).is_some() {
-                tr_community(
-                    self.settings.language,
-                    CommunityTextKey::CommunityIncompatible,
-                )
-                .to_string()
-            } else {
-                tr_community(
-                    self.settings.language,
-                    CommunityTextKey::CommunityRequiresLumia,
-                )
-                .to_string()
-            };
+        let Some((_version, artifact)) = best_compatible_artifact_for_host(plugin, &current) else {
+            let message = incompatible_plugin_message(self.settings.language, plugin);
             self.community_plugins.status = CommunityStatus::Error(message);
             cx.notify();
             return;
         };
+        if let Err(error) = validate_community_artifact_url(&artifact.url) {
+            self.community_plugins.status = CommunityStatus::Error(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
+        if artifact.size > MAX_PACKAGE_DOWNLOAD_BYTES {
+            self.community_plugins.status = CommunityStatus::Error(format!(
+                "package exceeds the {} MiB download limit",
+                MAX_PACKAGE_DOWNLOAD_BYTES / 1024 / 1024
+            ));
+            cx.notify();
+            return;
+        }
 
         let client = crate::bootstrap::http_client(cx);
+        let bg = cx.background_executor().clone();
+        let task_bg = bg.clone();
         let handle = self.self_handle.clone();
-        let url = artifact.url.clone();
-        let sha256 = artifact.sha256.clone();
-        let size = artifact.size;
+        let (url, sha256, size) = (artifact.url.clone(), artifact.sha256.clone(), artifact.size);
         let download_id = plugin.id.clone();
-        let version_str = version.version.clone();
-        let os = artifact.target_os.clone();
-        let arch = artifact.target_arch.clone();
+        let total_bytes = (size > 0).then_some(size);
         self.community_plugins.status = CommunityStatus::Downloading {
-            plugin_id: plugin.id.clone(),
+            plugin_id: download_id.clone(),
             downloaded_bytes: 0,
-            total_bytes: Some(size),
+            total_bytes,
         };
         cx.notify();
 
-        let dest = std::env::temp_dir().join(format!(
-            "{download_id}-{version_str}-{os}-{arch}.lumiaplugin"
-        ));
-        cx.spawn(async move |_this, cx| {
-            let cleanup_dest = dest.clone();
-            let result: anyhow::Result<PathBuf> = async {
-                let response = client
-                    .get(&url, http_client::AsyncBody::from(()), true)
-                    .await?;
-                if !response.status().is_success() {
-                    anyhow::bail!("http status {}", response.status());
-                }
-                let (_parts, mut body) = response.into_parts();
-                let mut file = std::fs::File::create(&dest)?;
-                let mut hasher = Sha256::new();
-                let mut downloaded: u64 = 0;
-                let mut buffer = [0_u8; 8192];
-                let mut last_notify = Instant::now();
-                loop {
-                    let n = futures::io::AsyncReadExt::read(&mut body, &mut buffer).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    downloaded += n as u64;
-                    if downloaded > MAX_PACKAGE_DOWNLOAD_BYTES {
-                        anyhow::bail!(
-                            "package exceeds the {} MiB download limit",
-                            MAX_PACKAGE_DOWNLOAD_BYTES / 1024 / 1024
-                        );
-                    }
-                    std::io::Write::write_all(&mut file, &buffer[..n])?;
-                    hasher.update(&buffer[..n]);
-                    if last_notify.elapsed() >= DOWNLOAD_PROGRESS_INTERVAL {
-                        last_notify = Instant::now();
-                        let _ = handle.update(cx, |this, cx| {
-                            if let CommunityStatus::Downloading { .. } =
-                                this.community_plugins.status
-                            {
-                                this.community_plugins.status = CommunityStatus::Downloading {
-                                    plugin_id: download_id.clone(),
-                                    downloaded_bytes: downloaded,
-                                    total_bytes: Some(size),
-                                };
-                            }
-                            cx.notify();
-                        });
-                    }
-                }
-                if size != 0 && downloaded != size {
-                    anyhow::bail!("download incomplete: {downloaded}/{size} bytes");
-                }
-                let digest = hex::encode(hasher.finalize());
-                if !digest.eq_ignore_ascii_case(&sha256) {
-                    anyhow::bail!("download failed SHA-256 verification");
-                }
-                Ok(dest)
-            }
-            .await;
+        let (progress_tx, progress_rx) = async_channel::bounded::<u64>(4);
+        let download_task = bg.spawn(async move {
+            download_verified_package(&client, &task_bg, &url, &sha256, size, &progress_tx).await
+        });
 
+        cx.spawn(async move |_this, cx| {
+            while let Ok(downloaded) = progress_rx.recv().await {
+                let _ = handle.update(cx, |this, cx| {
+                    if let CommunityStatus::Downloading { .. } = this.community_plugins.status {
+                        this.community_plugins.status = CommunityStatus::Downloading {
+                            plugin_id: download_id.clone(),
+                            downloaded_bytes: downloaded,
+                            total_bytes,
+                        };
+                        cx.notify();
+                    }
+                });
+            }
+            let result = download_task.await;
             let _ = handle.update(cx, |this, cx| match result {
-                Ok(path) => {
-                    this.community_plugins.status = CommunityStatus::Idle;
-                    this.inspect_plugin_package(path, cx);
+                Ok((run_dir, path)) => {
+                    this.community_plugins.status = CommunityStatus::Loaded;
+                    this.community_plugins.active_tab = CommunityTab::Installed;
+                    this.inspect_downloaded_plugin_package(path, run_dir, cx);
                 }
                 Err(error) => {
-                    let _ = std::fs::remove_file(&cleanup_dest);
                     this.community_plugins.status = CommunityStatus::Error(format!("{error:#}"));
                     cx.notify();
                 }
@@ -361,8 +266,6 @@ impl LumiaApp {
         .detach();
     }
 
-    /// Community plugins matching the current search query, sorted by name,
-    /// with the action the result card should offer.
     pub(crate) fn community_search_results(&self) -> Vec<(&CommunityPlugin, CommunityAction)> {
         let Some(index) = self.community_plugins.index.as_ref() else {
             return Vec::new();
@@ -383,41 +286,206 @@ impl LumiaApp {
                     .plugin_management
                     .installed
                     .iter()
-                    .find(|managed| managed.id == plugin.id);
-                let action = match installed {
-                    None if best_compatible_artifact_for_host(plugin, &current).is_some() => {
-                        CommunityAction::Install
-                    }
-                    None => CommunityAction::Incompatible,
-                    Some(managed)
-                        if best_compatible_artifact_for_host(plugin, &current)
-                            .is_some_and(|(version, _)| version.version != managed.version) =>
-                    {
-                        CommunityAction::Update
-                    }
-                    Some(_) => CommunityAction::Installed,
-                };
-                (plugin, action)
+                    .find(|managed| managed.id == plugin.id)
+                    .map(|managed| managed.version.as_str());
+                (
+                    plugin,
+                    community_action_for_plugin(plugin, installed, &current),
+                )
             })
             .collect()
     }
 }
 
-async fn fetch_index(client: &Arc<dyn http_client::HttpClient>) -> anyhow::Result<CommunityIndex> {
-    let response = client
-        .get(COMMUNITY_INDEX_URL, http_client::AsyncBody::from(()), true)
-        .await?;
-    if !response.status().is_success() {
-        anyhow::bail!("http status {}", response.status());
+async fn with_timeout<T>(
+    exec: &BackgroundExecutor,
+    label: &str,
+    future: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let (fut, timer) = (future.fuse(), exec.timer(HTTP_READ_TIMEOUT).fuse());
+    futures::pin_mut!(fut, timer);
+    futures::select! {
+        res = fut => res,
+        _ = timer => bail!("{label} timed out after {}s", HTTP_READ_TIMEOUT.as_secs()),
     }
+}
+
+async fn stream_http_bounded(
+    client: &Arc<dyn HttpClient>,
+    exec: &BackgroundExecutor,
+    url: &str,
+    max_bytes: u64,
+    label: &str,
+    mut on_chunk: impl FnMut(&[u8], u64) -> anyhow::Result<()>,
+) -> anyhow::Result<u64> {
+    let req = client.get(url, AsyncBody::from(()), true);
+    let response = with_timeout(exec, label, req).await?;
+    ensure!(
+        response.status().is_success(),
+        "http status {}",
+        response.status()
+    );
     let (_parts, mut body) = response.into_parts();
-    let mut bytes = Vec::new();
-    futures::io::AsyncReadExt::read_to_end(&mut body, &mut bytes).await?;
-    if bytes.len() > MAX_COMMUNITY_INDEX_BYTES {
-        anyhow::bail!(
-            "community plugin index exceeds {} MiB",
-            MAX_COMMUNITY_INDEX_BYTES / 1024 / 1024
-        );
+    let (mut total, mut buffer) = (0_u64, [0_u8; 16 * 1024]);
+    loop {
+        let n = with_timeout(exec, label, async {
+            body.read(&mut buffer).await.map_err(anyhow::Error::from)
+        })
+        .await?;
+        if n == 0 {
+            return Ok(total);
+        }
+        total = total.checked_add(n as u64).context("size overflow")?;
+        ensure!(total <= max_bytes, "{label} exceeds {max_bytes} bytes");
+        on_chunk(&buffer[..n], total)?;
     }
+}
+
+async fn download_verified_package(
+    client: &Arc<dyn HttpClient>,
+    exec: &BackgroundExecutor,
+    url: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+    progress_tx: &async_channel::Sender<u64>,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    validate_community_artifact_url(url)?;
+    let filename = format!("{}.lumiaplugin", uuid::Uuid::now_v7());
+    let (run_dir, dest, mut file) = create_private_staging_file(&plugin_downloads_dir(), &filename)
+        .context("create private plugin download file")?;
+    let outcome: anyhow::Result<()> = async {
+        let mut hasher = Sha256::new();
+        let mut last_notify = Instant::now();
+        let downloaded = stream_http_bounded(
+            client,
+            exec,
+            url,
+            MAX_PACKAGE_DOWNLOAD_BYTES,
+            "plugin download",
+            |chunk, total| {
+                file.write_all(chunk)?;
+                hasher.update(chunk);
+                if last_notify.elapsed() >= DOWNLOAD_PROGRESS_INTERVAL {
+                    last_notify = Instant::now();
+                    let _ = progress_tx.try_send(total);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        file.sync_all()?;
+        drop(file);
+        ensure!(
+            expected_size == 0 || downloaded == expected_size,
+            "download incomplete: {downloaded}/{expected_size} bytes"
+        );
+        let digest = hex::encode(hasher.finalize());
+        ensure!(
+            digest.eq_ignore_ascii_case(expected_sha256),
+            "download failed SHA-256 verification"
+        );
+        Ok(())
+    }
+    .await;
+    if let Err(error) = outcome {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        return Err(error);
+    }
+    Ok((run_dir, dest))
+}
+
+async fn fetch_index(
+    client: &Arc<dyn HttpClient>,
+    exec: &BackgroundExecutor,
+) -> anyhow::Result<CommunityIndex> {
+    let mut bytes = Vec::new();
+    stream_http_bounded(
+        client,
+        exec,
+        COMMUNITY_INDEX_URL,
+        MAX_COMMUNITY_INDEX_BYTES,
+        "community index",
+        |chunk, _| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .await?;
     parse_index(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::community_index::{is_newer_version, CommunityArtifact, CommunityPluginVersion};
+    use lumia_core::Language;
+    use lumia_plugin_host::{current_target_arch, current_target_os};
+
+    #[test]
+    fn url_validation_rejects_http_credentials_ports_and_untrusted_hosts() {
+        for ok in [
+            "https://github.com/iFence/lumia/releases/download/v0.2.3/pkg.lumiaplugin",
+            "https://objects.githubusercontent.com/bucket/pkg.lumiaplugin",
+            "https://release-assets.githubusercontent.com/pkg.lumiaplugin",
+            "https://raw.githubusercontent.com/iFence/awesome-lumia-plugin/main/pkg.lumiaplugin",
+        ] {
+            validate_community_artifact_url(ok).unwrap();
+        }
+        for bad in [
+            "http://github.com/iFence/lumia/pkg.lumiaplugin",
+            "https://evil.example.com/pkg.lumiaplugin",
+            "https://user:pass@github.com/iFence/lumia/pkg.lumiaplugin",
+            "https://github.com:8443/iFence/lumia/pkg.lumiaplugin",
+            "file:///tmp/pkg.lumiaplugin",
+        ] {
+            assert!(validate_community_artifact_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn semver_action_and_incompatible_messages_behave_correctly() {
+        let mut plugin = CommunityPlugin {
+            id: "com.example.foo".into(),
+            name: "Foo".into(),
+            description: String::new(),
+            author: None,
+            tags: Vec::new(),
+            permissions: Vec::new(),
+            repository: None,
+            website: None,
+            versions: Vec::new(),
+        };
+        assert_eq!(
+            incompatible_plugin_message(Language::English, &plugin),
+            tr_community(Language::English, CommunityTextKey::CommunityIncompatible)
+        );
+        plugin.versions.push(CommunityPluginVersion {
+            version: "1.2.0".into(),
+            minimum_lumia_version: "0.1.0".into(),
+            plugin_api_version: lumia_plugin_api::PROTOCOL_VERSION,
+            install_directory: "foo".into(),
+            artifacts: vec![CommunityArtifact {
+                target_os: current_target_os().into(),
+                target_arch: current_target_arch().into(),
+                url: "https://github.com/iFence/lumia/releases/download/v1.2.0/foo.lumiaplugin"
+                    .into(),
+                sha256: "a".repeat(64),
+                size: 10,
+            }],
+        });
+        let lumia = Version::new(0, 2, 3);
+        let action = |installed| community_action_for_plugin(&plugin, installed, &lumia);
+        assert_eq!(action(None), CommunityAction::Install);
+        assert_eq!(action(Some("1.1.0")), CommunityAction::Update);
+        assert_eq!(action(Some("1.2.0")), CommunityAction::Installed);
+        assert_eq!(action(Some("2.0.0")), CommunityAction::Installed);
+        assert!(!is_newer_version("1.2.0", "2.0.0"));
+
+        plugin.versions[0].minimum_lumia_version = "9.0.0".into();
+        let needs = incompatible_plugin_message(Language::English, &plugin);
+        assert!(needs.contains(tr_community(
+            Language::English,
+            CommunityTextKey::CommunityRequiresLumia
+        )));
+    }
 }

@@ -3,7 +3,7 @@ use gpui_kit::{
     div, point, px, rgb, AnyElement, Context, InteractiveElement, IntoElement, Keystroke,
     MouseButton, ParentElement, Pixels, Point, Styled, Window,
 };
-use lumia_core::{SettingsGroup, ShortcutId};
+use lumia_core::{FitMode, SettingsGroup, ShortcutId, ViewportState};
 
 use crate::app::LumiaApp;
 use crate::i18n::{tr, TextKey};
@@ -11,8 +11,7 @@ use crate::palette::Palette;
 use crate::plugin_panel::language_code;
 use crate::widgets::{context_menu_item, context_menu_item_enabled, CONTEXT_MENU_ITEM_HEIGHT};
 use crate::{
-    EDIT_PANEL_WIDTH, STATUS_BAR_HEIGHT, STATUS_MENU_BOTTOM, ZOOM_MENU_ITEM_HEIGHT,
-    ZOOM_MENU_RIGHT, ZOOM_MENU_WIDTH,
+    STATUS_BAR_HEIGHT, STATUS_MENU_BOTTOM, ZOOM_MENU_ITEM_HEIGHT, ZOOM_MENU_RIGHT, ZOOM_MENU_WIDTH,
 };
 
 const CONTEXT_MENU_WIDTH: f32 = 192.0;
@@ -33,13 +32,7 @@ impl LumiaApp {
                 self.plugin_canvas_available(),
             )
             .len();
-        let right_inset = if self.editing.mode.is_some() {
-            EDIT_PANEL_WIDTH
-        } else if self.plugins.active.is_some() {
-            crate::PLUGIN_PANEL_WIDTH
-        } else {
-            0.0
-        };
+        let right_inset = self.right_panel_width();
         let bottom_inset = if self.status_bar_visible() {
             STATUS_BAR_HEIGHT
         } else {
@@ -80,6 +73,10 @@ impl LumiaApp {
             },
         );
 
+        let target_viewport = self.active_target_viewport();
+        let effective_scale = self
+            .comparison_zoom_fraction()
+            .or_else(|| self.image_display_scale(window));
         let presets = [32.0, 16.0, 8.0, 4.0, 2.0, 1.5, 1.0, 0.5, 0.1];
         Some(
             div()
@@ -95,7 +92,7 @@ impl LumiaApp {
                 .bg(rgb(palette.panel_bg))
                 .shadow_lg()
                 .children(presets.into_iter().map(|zoom| {
-                    let active = (self.viewer.viewport().zoom - zoom).abs() < 0.01;
+                    let active = zoom_preset_is_active(target_viewport, effective_scale, zoom);
                     self.render_zoom_menu_item(zoom, active, palette, cx)
                 }))
                 .into_any_element(),
@@ -146,11 +143,14 @@ impl LumiaApp {
             .child(format!("{:.0}%", zoom * 100.0))
             .into_any_element()
     }
+
     pub(crate) fn render_context_menu(
         &self,
+        window: &Window,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
+        let position = self.ui.context_menu_position?;
         let language = self.settings.language;
         let has_image = self.viewer.has_document();
         // `metadata` is populated for every supported format, so check for
@@ -165,7 +165,7 @@ impl LumiaApp {
         } else {
             TextKey::Slideshow
         };
-        let fullscreen_label = if self.ui.is_fullscreen {
+        let fullscreen_label = if window.is_fullscreen() {
             TextKey::ExitFullscreen
         } else {
             TextKey::Fullscreen
@@ -177,7 +177,7 @@ impl LumiaApp {
         );
         let plugin_elements = self.render_plugin_context_menu_items(plugin_items, palette, cx);
 
-        self.ui.context_menu_position.map(|position| {
+        Some(
             div()
                 .id("viewer-context-menu")
                 .absolute()
@@ -262,7 +262,7 @@ impl LumiaApp {
                 .child(context_menu_item_enabled(
                     "comfy-workflow-menu-item",
                     "ComfyUI Workflow",
-                    self.has_comfy_workflow(),
+                    !self.comparison_active() && self.has_comfy_workflow(),
                     Keystroke::parse("w").ok(),
                     palette,
                     cx,
@@ -335,13 +335,25 @@ impl LumiaApp {
                         this.ui.context_menu_position = None;
                         cx.quit();
                     },
-                ))
-        })
+                )),
+        )
+    }
+}
+
+fn zoom_preset_is_active(
+    viewport: &ViewportState,
+    effective_scale: Option<f32>,
+    preset: f32,
+) -> bool {
+    if viewport.fit_mode == FitMode::FitToWindow {
+        effective_scale.is_some_and(|scale| (scale - preset).abs() < 0.01)
+    } else {
+        (viewport.zoom - preset).abs() < 0.01
     }
 }
 
 fn context_menu_height(plugin_item_count: usize) -> f32 {
-    2.0 + 8.0 + (12 + plugin_item_count) as f32 * CONTEXT_MENU_ITEM_HEIGHT + 3.0 * 9.0
+    2.0 + 8.0 + (13 + plugin_item_count) as f32 * CONTEXT_MENU_ITEM_HEIGHT + 3.0 * 9.0
 }
 
 fn clamp_menu_coordinate(
@@ -366,7 +378,7 @@ mod tests {
         );
         assert_eq!(
             clamp_menu_coordinate(590.0, 600.0, context_menu_height(0), STATUS_BAR_HEIGHT),
-            183.0
+            155.0
         );
     }
 
@@ -388,5 +400,18 @@ mod tests {
             context_menu_height(2) - context_menu_height(0),
             2.0 * CONTEXT_MENU_ITEM_HEIGHT
         );
+    }
+
+    #[test]
+    fn zoom_preset_checkmark_follows_effective_scale_in_fit_mode() {
+        let fit = ViewportState::default();
+        assert!(!zoom_preset_is_active(&fit, Some(0.43), 1.0));
+        assert!(zoom_preset_is_active(&fit, Some(0.5), 0.5));
+        assert!(!zoom_preset_is_active(&fit, None, 1.0));
+
+        let mut manual = ViewportState::default();
+        manual.set_zoom(2.0);
+        assert!(zoom_preset_is_active(&manual, Some(2.0), 2.0));
+        assert!(!zoom_preset_is_active(&manual, Some(2.0), 1.0));
     }
 }

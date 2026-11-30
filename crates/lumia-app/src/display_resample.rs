@@ -1,14 +1,14 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::{Context, RenderImage, WeakEntity, Window};
-use lumia_core::{ImageLoadError, ResampleFilter, ViewportState};
+use gpui_kit::{App, Context, RenderImage, WeakEntity, Window};
+use lumia_core::{DecodeCancellation, ImageLoadError, ResampleFilter};
 
 use crate::app::LumiaApp;
 use crate::load_state::PreparedImage;
 use crate::resample_job::run_resample_job;
+use crate::util::is_svg_path;
 
 /// Quiet period after the last zoom change before a resample job runs, so
 /// continuous scroll gestures do not queue repeated full-image resizes.
@@ -26,6 +26,8 @@ pub(crate) struct ResampleKey {
     pub(crate) height: u32,
     pub(crate) region: Option<lumia_core::ImagePixelRect>,
     pub(crate) source_dimensions: Option<(u32, u32)>,
+    /// Clockwise quarter-turn rotation (0..4) of the source bitmap.
+    pub(crate) rotation_quarter_turns: u8,
     /// Draw crisp pixels instead of applying `filter` (GPU path only).
     pub(crate) pixels: Option<PixelView>,
 }
@@ -68,7 +70,7 @@ pub(crate) struct ResamplePreview {
     pending: bool,
     generation: u64,
     image: Option<PreparedImage>,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<DecodeCancellation>,
     pub(crate) error: Option<String>,
 }
 
@@ -83,11 +85,6 @@ impl ResamplePreview {
 
     /// The most recent finished region bitmap for `key`'s document, with the
     /// region it covers and the full destination grid that region belongs to.
-    ///
-    /// Used so the view never blanks between jobs. After a pan the grid is
-    /// unchanged and the old output is still pixel-exact where it overlaps the
-    /// new view; after a zoom the caller stretches it onto the new grid until
-    /// the replacement finishes.
     pub(crate) fn latest_region(
         &self,
         key: &ResampleKey,
@@ -95,7 +92,8 @@ impl ResamplePreview {
         let ready = self.ready_key.as_ref()?;
         let same_source = ready.path == key.path
             && ready.filter == key.filter
-            && ready.source_dimensions == key.source_dimensions;
+            && ready.source_dimensions == key.source_dimensions
+            && ready.rotation_quarter_turns == key.rotation_quarter_turns;
         same_source
             .then(|| {
                 Some((
@@ -109,12 +107,6 @@ impl ResamplePreview {
 
     /// The most recent finished bitmap, but only while it was resampled from
     /// `path`.
-    ///
-    /// Used as a stopgap so the chosen filter stays visible while a new scale
-    /// is processing. It must not cross a document boundary: after navigating
-    /// to another file the outgoing image's bitmap would be stretched into the
-    /// incoming image's frame, which reads as the old image jumping to a new
-    /// scale before the new one appears.
     pub(crate) fn latest_for(&self, path: &Path) -> Option<PreparedImage> {
         match &self.ready_key {
             Some(key) if key.path == path => self.image.clone(),
@@ -122,24 +114,36 @@ impl ResamplePreview {
         }
     }
 
-    /// Drop the cached bitmap and abandon any running job.
-    ///
-    /// A cached bitmap is only valid for the source image it was produced
-    /// from, so this must run whenever that source is replaced. Navigation
-    /// changes the pane's path before the replacement decodes, which leaves a
-    /// window where the cache answers for the new path while still holding the
-    /// outgoing image's pixels; clearing it here keeps the incoming image on
-    /// its own unfiltered bitmap until its resample finishes.
-    pub(crate) fn invalidate(&mut self) {
+    pub(crate) fn latest_for_rotation(
+        &self,
+        path: &Path,
+        rotation_quarter_turns: u8,
+    ) -> Option<PreparedImage> {
+        let turns = rotation_quarter_turns % 4;
+        match &self.ready_key {
+            Some(key) if key.path == path && key.rotation_quarter_turns == turns => {
+                self.image.clone()
+            }
+            _ => None,
+        }
+    }
+
+    /// Drop the cached bitmap and abandon any running job, returning the
+    /// retired image so callers can drop its GPU sprite-atlas texture.
+    pub(crate) fn invalidate(&mut self) -> Option<PreparedImage> {
         self.cancel_job();
-        // Bumping the generation makes an in-flight completion a no-op, so it
-        // cannot repopulate the cache after this point.
         self.generation = self.generation.wrapping_add(1);
         self.key = None;
         self.ready_key = None;
         self.pending = false;
-        self.image = None;
         self.error = None;
+        self.image.take()
+    }
+
+    pub(crate) fn invalidate_and_drop(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        if let Some(image) = self.invalidate() {
+            cx.drop_image(image.render_image(), window);
+        }
     }
 
     /// Schedule (or drop) the pending request for this preview. Passing
@@ -149,11 +153,12 @@ impl ResamplePreview {
         request: Option<ResampleRequest>,
         slot: ResampleSlot,
         handle: WeakEntity<LumiaApp>,
+        window: Option<&mut Window>,
         cx: &mut Context<LumiaApp>,
     ) {
         let Some(request) = request else {
-            if self.key.is_some() {
-                self.invalidate();
+            if self.key.is_some() || self.image.is_some() {
+                self.invalidate_and_drop(window, cx);
             }
             return;
         };
@@ -175,6 +180,7 @@ impl ResamplePreview {
             request.key.region.is_some()
                 && ready.region.is_some()
                 && ready.path == request.key.path
+                && ready.rotation_quarter_turns == request.key.rotation_quarter_turns
                 && (ready.width, ready.height) == (request.key.width, request.key.height)
         });
         let debounce = if same_grid {
@@ -191,21 +197,22 @@ impl ResamplePreview {
         self.pending = true;
         self.error = None;
 
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = DecodeCancellation::default();
         self.cancel = Some(cancel.clone());
 
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(debounce).await;
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return;
             }
             let ResampleRequest { key, source } = request;
             let job_key = key.clone();
+            let job_cancel = cancel.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { run_resample_job(source, &job_key) })
+                .spawn(async move { run_resample_job(source, &job_key, &job_cancel) })
                 .await;
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return;
             }
             let _ = handle.update(cx, |this, cx| {
@@ -219,7 +226,7 @@ impl ResamplePreview {
 
     fn cancel_job(&mut self) {
         if let Some(cancel) = self.cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
+            cancel.cancel();
         }
     }
 
@@ -249,6 +256,7 @@ impl ResamplePreview {
                 }
                 true
             }
+            Err(ImageLoadError::Cancelled) => false,
             Err(error) => {
                 self.error = Some(error.to_string());
                 true
@@ -257,7 +265,7 @@ impl ResamplePreview {
     }
 }
 
-fn resolve_slot<'a>(this: &'a mut LumiaApp, slot: ResampleSlot) -> Option<&'a mut ResamplePreview> {
+fn resolve_slot(this: &mut LumiaApp, slot: ResampleSlot) -> Option<&mut ResamplePreview> {
     match slot {
         ResampleSlot::MainDisplay => Some(&mut this.display_resample),
         ResampleSlot::ComparisonLeft => Some(&mut this.comparison.as_mut()?.left_resample),
@@ -295,7 +303,11 @@ impl LumiaApp {
 
     /// Refresh the pending resample requests for the main viewer and, when
     /// comparison mode is active, both comparison panes.
-    pub(crate) fn schedule_viewer_resamples(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn schedule_viewer_resamples(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // With a GPU resampler every filter is drawn as a visible region;
         // without one only Magic Kernel Sharp takes that path, on the CPU.
         let gpu = self.gpu_display.prepare(window).is_some();
@@ -305,121 +317,115 @@ impl LumiaApp {
         }
         if self.comparison.is_some()
             && self.viewer.rotation_quarter_turns() == 0
+            && self.large_image.is_preview_ready()
             && self.large_image.begin_raster_build()
         {
             self.start_large_image_raster_build(cx);
         }
         let filter = self.settings.resample_filter;
         let handle = self.self_handle.clone();
-        let rotation = self.viewer.rotation_quarter_turns();
+        let rotation = self.viewer.rotation_quarter_turns() % 4;
 
         let main_display = self.scaled_image_size(window);
-        // Tiled sources already have a preview and a detail layer. Resizing
-        // their preview cannot create detail and competes with tile jobs.
+        // Tiled sources already have a preview and a detail layer. Animated
+        // and SVG documents bypass CPU resampling as well.
         let base = self.loads.display_image(rotation).filter(|_| {
-            !self
-                .image_path()
-                .is_some_and(|path| self.large_image.is_active(path))
+            !self.loads.is_animated()
+                && !self
+                    .image_path()
+                    .is_some_and(|path| self.large_image.is_active(path) || is_svg_path(path))
         });
-        let main_request = plan_display_resample(base, self.image_path(), filter, main_display);
-
-        // Snapshot before the match: both are immutable reads and
-        // `ViewportState` is `Copy`, so this costs nothing.
-        let main_viewport = *self.viewer.viewport();
-        let (
-            left_bounds,
-            left_viewport,
-            right_bounds,
-            right_viewport,
-            comparison_path,
-            comparison_image,
-        ) = match self.comparison.as_ref() {
-            Some(state) => (
-                state.left_pane_bounds,
-                // The left pane is rendered from the main viewer's viewport, so
-                // its resample key must be built from that one too. Using
-                // `state.viewport` here produced a key the renderer never
-                // matches against, leaving the left pane on a stale bitmap.
-                main_viewport,
-                state.right_pane_bounds,
-                state.viewport,
-                Some(state.path.clone()),
-                state.display_image().cloned(),
-            ),
-            None => (
-                None,
-                ViewportState::default(),
-                None,
-                ViewportState::default(),
-                None,
-                None,
-            ),
-        };
-
-        let mut left_request = match (base.as_ref(), self.image_path(), left_bounds) {
-            (Some(source), Some(path), Some(bounds)) => crate::comparison::pane_display_size(
-                &left_viewport,
-                source.dimensions(),
-                Some(bounds.size),
-            )
-            .and_then(|display| build_request(source, path, filter, display)),
-            _ => None,
-        };
-        if rotation == 0 {
-            if let (Some(raster), Some(path), Some(bounds)) =
-                (self.large_image.raster(), self.image_path(), left_bounds)
-            {
-                left_request = crate::comparison::pane_display_size(
-                    &left_viewport,
-                    raster.dimensions(),
+        let main_request =
+            plan_display_resample(base, self.image_path(), filter, rotation, main_display);
+        let comparison_requests = self.comparison.as_ref().map(|state| {
+            let main_viewport = *self.viewer.viewport();
+            let mut left_request = match (base, self.image_path(), state.left_pane_bounds) {
+                (Some(source), Some(path), Some(bounds)) => crate::comparison::pane_display_size(
+                    &main_viewport,
+                    source.dimensions(),
                     Some(bounds.size),
                 )
-                .and_then(|display| {
-                    let width = display.0.round().max(1.0) as u32;
-                    let height = display.1.round().max(1.0) as u32;
-                    (u64::from(width) * u64::from(height) <= MAX_RESAMPLE_PIXELS).then(|| {
-                        ResampleRequest {
-                            key: ResampleKey {
-                                path: path.to_path_buf(),
-                                filter,
-                                width,
-                                height,
-                                region: None,
-                                source_dimensions: None,
-                                pixels: None,
-                            },
-                            source: ResampleSource::Raster(raster),
-                        }
-                    })
-                });
+                .and_then(|display| build_request(source, path, filter, rotation, display)),
+                _ => None,
+            };
+            if rotation == 0 {
+                if let (Some(raster), Some(path), Some(bounds)) = (
+                    self.large_image.raster(),
+                    self.image_path(),
+                    state.left_pane_bounds,
+                ) {
+                    left_request = crate::comparison::pane_display_size(
+                        &main_viewport,
+                        raster.dimensions(),
+                        Some(bounds.size),
+                    )
+                    .and_then(|display| {
+                        let width = display.0.round().max(1.0) as u32;
+                        let height = display.1.round().max(1.0) as u32;
+                        (u64::from(width) * u64::from(height) <= MAX_RESAMPLE_PIXELS).then(|| {
+                            ResampleRequest {
+                                key: ResampleKey {
+                                    path: path.to_path_buf(),
+                                    filter,
+                                    width,
+                                    height,
+                                    region: None,
+                                    source_dimensions: None,
+                                    rotation_quarter_turns: 0,
+                                    pixels: None,
+                                },
+                                source: ResampleSource::Raster(raster),
+                            }
+                        })
+                    });
+                }
             }
-        }
-        let right_request = match (
-            comparison_image.as_ref(),
-            comparison_path.as_deref(),
-            right_bounds,
-        ) {
-            (Some(source), Some(path), Some(bounds)) => crate::comparison::pane_display_size(
-                &right_viewport,
-                source.dimensions(),
-                Some(bounds.size),
-            )
-            .and_then(|display| build_request(source, path, filter, display)),
-            _ => None,
-        };
+            let right_request = match (state.display_image(), state.right_pane_bounds) {
+                (Some(source), Some(bounds)) if !is_svg_path(&state.path) => {
+                    crate::comparison::pane_display_size(
+                        &state.viewport,
+                        source.dimensions(),
+                        Some(bounds.size),
+                    )
+                    .and_then(|display| {
+                        build_request(
+                            source,
+                            &state.path,
+                            filter,
+                            state.rotation_quarter_turns % 4,
+                            display,
+                        )
+                    })
+                }
+                _ => None,
+            };
+            (left_request, right_request)
+        });
 
-        self.display_resample
-            .request(main_request, ResampleSlot::MainDisplay, handle.clone(), cx);
-        if let Some(state) = self.comparison.as_mut() {
+        self.display_resample.request(
+            main_request,
+            ResampleSlot::MainDisplay,
+            handle.clone(),
+            Some(window),
+            cx,
+        );
+        if let (Some(state), Some((left_request, right_request))) =
+            (self.comparison.as_mut(), comparison_requests)
+        {
             state.left_resample.request(
                 left_request,
                 ResampleSlot::ComparisonLeft,
                 handle.clone(),
+                Some(window),
                 cx,
             );
-            state
-                .right_resample
-                .request(right_request, ResampleSlot::ComparisonRight, handle, cx);
+            state.right_resample.request(
+                right_request,
+                ResampleSlot::ComparisonRight,
+                handle,
+                Some(window),
+                cx,
+            );
         }
     }
 }
@@ -428,19 +434,21 @@ fn plan_display_resample(
     source: Option<&PreparedImage>,
     path: Option<&Path>,
     filter: ResampleFilter,
+    rotation_quarter_turns: u8,
     display_size: Option<(f32, f32)>,
 ) -> Option<ResampleRequest> {
     let (source, path) = match (source, path) {
         (Some(source), Some(path)) => (source, path),
         _ => return None,
     };
-    build_request(source, path, filter, display_size?)
+    build_request(source, path, filter, rotation_quarter_turns, display_size?)
 }
 
 fn build_request(
     source: &PreparedImage,
     path: &Path,
     filter: ResampleFilter,
+    rotation_quarter_turns: u8,
     display_size: (f32, f32),
 ) -> Option<ResampleRequest> {
     let (source_width, source_height) = source.dimensions();
@@ -460,6 +468,7 @@ fn build_request(
             height: target_height,
             region: None,
             source_dimensions: None,
+            rotation_quarter_turns: rotation_quarter_turns % 4,
             pixels: None,
         },
         source: ResampleSource::Bitmap(source.render_image()),

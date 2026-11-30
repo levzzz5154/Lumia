@@ -1,17 +1,15 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::Context;
 use lumia_plugin_api::PluginPermission;
+use lumia_plugin_host::{
+    inspect_official_package_and_manifest, install_verified_package, load_official_ui_plugin,
+    uninstall_plugin, user_plugin_root, validate_compatibility, InstalledPlugin,
+    PluginInstallationError, PluginPackageError, PluginRegistry, VerifiedPluginPackage,
+};
 
 use crate::app::LumiaApp;
-use crate::plugin_catalog::{
-    load_official_ui_plugin, user_plugin_root, InstalledPlugin, PluginRegistry,
-};
-use crate::plugin_installation::{install_verified_package, uninstall_plugin};
-use crate::plugin_package::{
-    inspect_official_package, inspect_packaged_plugin_manifest, validate_compatibility,
-    VerifiedPluginPackage,
-};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManagedPlugin {
@@ -45,6 +43,7 @@ pub(crate) struct PendingPluginInstall {
     pub(crate) name: String,
     pub(crate) permissions: Vec<PluginPermission>,
     pub(crate) installed_version: Option<String>,
+    pub(crate) cleanup_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,11 +79,28 @@ pub(crate) enum PluginManagementStatus {
     },
 }
 
+impl PluginManagementStatus {
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Inspecting | Self::Installing | Self::Removing { .. }
+        )
+    }
+}
+
 pub(crate) struct PluginManagementState {
     pub(crate) installed: Vec<ManagedPlugin>,
     pub(crate) pending: Option<PendingPluginInstall>,
     pub(crate) status: PluginManagementStatus,
     generation: u64,
+}
+
+impl Drop for PluginManagementState {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            cleanup_temp_dir(pending.cleanup_dir.as_deref());
+        }
+    }
 }
 
 impl PluginManagementState {
@@ -101,6 +117,7 @@ impl PluginManagementState {
     fn refresh(&mut self, registry: &PluginRegistry) {
         self.installed = managed_plugins(registry);
     }
+
     fn record_installed(&mut self, plugin: &InstalledPlugin) {
         let managed = ManagedPlugin::from_installed(plugin);
         self.installed.retain(|existing| existing.id != managed.id);
@@ -111,7 +128,9 @@ impl PluginManagementState {
 
     fn begin_inspection(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
-        self.pending = None;
+        if let Some(previous) = self.pending.take() {
+            cleanup_temp_dir(previous.cleanup_dir.as_deref());
+        }
         self.status = PluginManagementStatus::Inspecting;
         self.generation
     }
@@ -122,13 +141,18 @@ impl PluginManagementState {
 
     pub(crate) fn cancel_pending(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.pending = None;
+        if let Some(previous) = self.pending.take() {
+            cleanup_temp_dir(previous.cleanup_dir.as_deref());
+        }
         self.status = PluginManagementStatus::Idle;
     }
 }
 
 impl LumiaApp {
     pub(crate) fn choose_plugin_package(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_management.status.is_busy() {
+            return;
+        }
         let handle = self.self_handle.clone();
         cx.spawn(async move |_this, cx| {
             let selected = cx
@@ -147,9 +171,23 @@ impl LumiaApp {
         .detach();
     }
 
-    pub(crate) fn inspect_plugin_package(
+    pub(crate) fn inspect_plugin_package(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.inspect_plugin_package_inner(path, None, cx);
+    }
+
+    pub(crate) fn inspect_downloaded_plugin_package(
         &mut self,
-        path: std::path::PathBuf,
+        path: PathBuf,
+        cleanup_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.inspect_plugin_package_inner(path, Some(cleanup_dir), cx);
+    }
+
+    fn inspect_plugin_package_inner(
+        &mut self,
+        path: PathBuf,
+        cleanup_dir: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
         let generation = self.plugin_management.begin_inspection();
@@ -164,20 +202,16 @@ impl LumiaApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let package = inspect_official_package(&path, None)?;
+                    let (package, plugin_manifest) = inspect_official_package_and_manifest(&path)?;
                     let installed_version =
                         installed_versions.get(&package.manifest.plugin_id).cloned();
                     validate_compatibility(&package.manifest, installed_version.as_deref())?;
-                    let plugin_manifest = inspect_packaged_plugin_manifest(&package)?;
-                    Ok::<_, crate::plugin_package::PluginPackageError>((
-                        package,
-                        plugin_manifest,
-                        installed_version,
-                    ))
+                    Ok::<_, PluginPackageError>((package, plugin_manifest, installed_version))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.plugin_management.is_current(generation) {
+                    cleanup_temp_dir(cleanup_dir.as_deref());
                     return;
                 }
                 match result {
@@ -187,11 +221,13 @@ impl LumiaApp {
                             name: manifest.name,
                             permissions: manifest.permissions,
                             installed_version,
+                            cleanup_dir,
                         });
                         this.plugin_management.status =
                             PluginManagementStatus::AwaitingConfirmation;
                     }
                     Err(error) => {
+                        cleanup_temp_dir(cleanup_dir.as_deref());
                         this.plugin_management.pending = None;
                         this.plugin_management.status = PluginManagementStatus::Error {
                             kind: package_error_kind(&error),
@@ -206,6 +242,9 @@ impl LumiaApp {
     }
 
     pub(crate) fn confirm_plugin_install(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_management.status.is_busy() {
+            return;
+        }
         let Some(pending) = self.plugin_management.pending.clone() else {
             return;
         };
@@ -222,6 +261,7 @@ impl LumiaApp {
         let generation = self.plugin_management.generation;
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let cleanup_dir = pending.cleanup_dir.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -229,16 +269,13 @@ impl LumiaApp {
                     let installed_root =
                         plugin_root.join(&pending.package.manifest.install_directory);
                     let installed = load_official_ui_plugin(&installed_root).map_err(|error| {
-                        crate::plugin_installation::PluginInstallationError::RuntimeValidation(
-                            error.to_string(),
-                        )
+                        PluginInstallationError::RuntimeValidation(error.to_string())
                     })?;
-                    Ok::<_, crate::plugin_installation::PluginInstallationError>((
-                        outcome, installed,
-                    ))
+                    Ok::<_, PluginInstallationError>((outcome, installed))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                cleanup_temp_dir(cleanup_dir.as_deref());
                 if !this.plugin_management.is_current(generation) {
                     return;
                 }
@@ -254,6 +291,9 @@ impl LumiaApp {
                         };
                     }
                     Err(error) => {
+                        if cleanup_dir.is_some() {
+                            this.plugin_management.pending = None;
+                        }
                         this.plugin_management.status = PluginManagementStatus::Error {
                             kind: PluginManagementErrorKind::Installation,
                             message: error.to_string(),
@@ -267,11 +307,20 @@ impl LumiaApp {
     }
 
     pub(crate) fn cancel_plugin_install(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.plugin_management.status,
+            PluginManagementStatus::Installing
+        ) {
+            return;
+        }
         self.plugin_management.cancel_pending();
         cx.notify();
     }
 
     pub(crate) fn remove_managed_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        if self.plugin_management.status.is_busy() {
+            return;
+        }
         let Some(plugin) = self
             .plugin_management
             .installed
@@ -343,6 +392,12 @@ impl LumiaApp {
     }
 }
 
+fn cleanup_temp_dir(dir: Option<&Path>) {
+    if let Some(dir) = dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 fn managed_plugins(registry: &PluginRegistry) -> Vec<ManagedPlugin> {
     let Some(user_root) = user_plugin_root() else {
         return Vec::new();
@@ -356,10 +411,8 @@ fn managed_plugins(registry: &PluginRegistry) -> Vec<ManagedPlugin> {
     plugins
 }
 
-fn package_error_kind(
-    error: &crate::plugin_package::PluginPackageError,
-) -> PluginManagementErrorKind {
-    use crate::plugin_package::PluginPackageError as Error;
+fn package_error_kind(error: &PluginPackageError) -> PluginManagementErrorKind {
+    use PluginPackageError as Error;
     match error {
         Error::IncompatiblePlatform { .. }
         | Error::IncompatibleArchitecture { .. }
@@ -385,6 +438,7 @@ mod tests {
         assert!(!state.is_current(first));
         assert!(state.is_current(second));
         assert_eq!(state.status, PluginManagementStatus::Inspecting);
+        assert!(state.status.is_busy());
     }
 
     #[test]
@@ -396,12 +450,13 @@ mod tests {
 
         assert!(state.pending.is_none());
         assert_eq!(state.status, PluginManagementStatus::Idle);
+        assert!(!state.status.is_busy());
     }
 
     #[test]
     fn invalid_signature_is_a_stable_invalid_package_category() {
         assert_eq!(
-            package_error_kind(&crate::plugin_package::PluginPackageError::InvalidSignature),
+            package_error_kind(&PluginPackageError::InvalidSignature),
             PluginManagementErrorKind::InvalidPackage
         );
     }

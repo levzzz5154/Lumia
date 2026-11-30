@@ -1,26 +1,29 @@
-use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use lumia_core::{
-    ColorDescription, DecodeCancellation, ExifMetadata, GpsCoordinates, ImageMetadata, PixelFormat,
-    TransferFunction,
+    ColorDescription, DecodeCancellation, DecodePolicy, ExifMetadata, GpsCoordinates,
+    ImageLoadError, ImageMetadata, PixelFormat, TransferFunction,
 };
 use lumia_plugin_api::{
     DecodePreviewParams, DecodePreviewResult, ImagePath, PluginImageMetadata, PluginManifest,
     ProbeParams, ProbeResult,
 };
 use lumia_plugin_host::{PluginHostError, PluginProcess};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::load_state::PreparedImage;
+use crate::util::private_cache_subdir;
 
 pub(crate) const MAX_PREVIEW_SIDE: u32 = 4096;
 const PREVIEW_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const DECODE_TIMEOUT: Duration = Duration::from_secs(120);
+const TEMP_GRACE_PERIOD: Duration = Duration::from_secs(5 * 60);
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 pub(crate) struct ProfessionalPreview {
@@ -44,6 +47,37 @@ pub(crate) enum ProfessionalDecodeError {
     PluginUnavailable,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct CachedProbeSidecar {
+    width: Option<u32>,
+    height: Option<u32>,
+    format_name: Option<String>,
+    metadata: Option<PluginImageMetadata>,
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub(crate) fn decode_professional_preview(
     path: &Path,
     manifest: &PluginManifest,
@@ -52,6 +86,27 @@ pub(crate) fn decode_professional_preview(
     if cancellation.is_cancelled() {
         return Err(ProfessionalDecodeError::Cancelled);
     }
+    let directory = private_cache_subdir("professional-previews");
+    let key = preview_cache_key(path, manifest)?;
+    let output_path = directory.join(format!("{key}.png"));
+    let sidecar_path = directory.join(format!("{key}.meta.json"));
+
+    if let Some(sidecar) = read_sidecar(&sidecar_path) {
+        match load_valid_preview(&output_path, None, cancellation) {
+            Ok(decoded) => {
+                let metadata = build_image_metadata(&sidecar, &decoded);
+                return Ok(ProfessionalPreview {
+                    image: PreparedImage::from_decoded(decoded),
+                    metadata,
+                });
+            }
+            Err(ProfessionalDecodeError::Cancelled) => {
+                return Err(ProfessionalDecodeError::Cancelled);
+            }
+            Err(_) => {}
+        }
+    }
+
     let mut process = PluginProcess::spawn(manifest).map_err(map_host_error)?;
     process.initialize_for(manifest).map_err(map_host_error)?;
 
@@ -73,58 +128,96 @@ pub(crate) fn decode_professional_preview(
         return Err(ProfessionalDecodeError::UnsupportedFormat);
     }
 
-    let output_path = preview_cache_path(path, manifest)?;
-    let decoded = match load_valid_preview(&output_path, None) {
-        Ok(decoded) => decoded,
-        Err(_) => {
-            if output_path.exists() {
-                fs::remove_file(&output_path).map_err(|_| ProfessionalDecodeError::DecodeFailed)?;
-            }
-            let result: DecodePreviewResult = process
-                .request_interruptible(
-                    "image.decode_preview",
-                    DecodePreviewParams {
-                        input,
-                        output_path: output_path.clone(),
-                        max_width: MAX_PREVIEW_SIDE,
-                        max_height: MAX_PREVIEW_SIDE,
-                    },
-                    DECODE_TIMEOUT,
-                    || cancellation.is_cancelled(),
-                )
-                .map_err(map_host_error)?;
-            validate_decode_result(&result, &output_path)?;
-            let decoded = load_valid_preview(&output_path, Some((result.width, result.height)))?;
-            let directory = output_path
-                .parent()
-                .ok_or(ProfessionalDecodeError::DecodeFailed)?;
-            prune_cache_to(directory, PREVIEW_CACHE_BYTES, Some(&output_path))
-                .map_err(|_| ProfessionalDecodeError::DecodeFailed)?;
-            decoded
-        }
-    };
+    let temp_output = directory.join(format!("{key}.{}.tmp.png", Uuid::now_v7()));
+    let mut temp_guard = TempFileGuard::new(temp_output.clone());
+    let result: DecodePreviewResult = process
+        .request_interruptible(
+            "image.decode_preview",
+            DecodePreviewParams {
+                input,
+                output_path: temp_output.clone(),
+                max_width: MAX_PREVIEW_SIDE,
+                max_height: MAX_PREVIEW_SIDE,
+            },
+            DECODE_TIMEOUT,
+            || cancellation.is_cancelled(),
+        )
+        .map_err(map_host_error)?;
+    validate_decode_result(&result, &temp_output)?;
+    let decoded = load_valid_preview(
+        &temp_output,
+        Some((result.width, result.height)),
+        cancellation,
+    )?;
 
-    let metadata = ImageMetadata {
-        width: probe
-            .width
-            .filter(|width| *width > 0)
-            .unwrap_or(decoded.width),
-        height: probe
-            .height
-            .filter(|height| *height > 0)
-            .unwrap_or(decoded.height),
+    replace_file(&temp_output, &output_path).map_err(|_| ProfessionalDecodeError::DecodeFailed)?;
+    temp_guard.disarm();
+
+    let sidecar = CachedProbeSidecar {
+        width: probe.width,
+        height: probe.height,
+        format_name: probe.format_name,
+        metadata: probe.metadata,
+    };
+    write_sidecar(&directory, &key, &sidecar_path, &sidecar);
+    let _ = prune_cache_to(
+        &directory,
+        PREVIEW_CACHE_BYTES,
+        &[output_path.as_path(), sidecar_path.as_path()],
+    );
+
+    let metadata = build_image_metadata(&sidecar, &decoded);
+    Ok(ProfessionalPreview {
+        image: PreparedImage::from_decoded(decoded),
+        metadata,
+    })
+}
+
+fn build_image_metadata(
+    sidecar: &CachedProbeSidecar,
+    decoded: &lumia_core::DecodedImage,
+) -> ImageMetadata {
+    ImageMetadata {
+        width: sidecar.width.filter(|w| *w > 0).unwrap_or(decoded.width),
+        height: sidecar.height.filter(|h| *h > 0).unwrap_or(decoded.height),
         color: ColorDescription {
             pixel_format: PixelFormat::U8,
             transfer: TransferFunction::Srgb,
             has_alpha: true,
         },
-        format_name: probe.format_name,
-        exif: plugin_exif(probe.metadata),
+        format_name: sidecar.format_name.clone(),
+        exif: plugin_exif(sidecar.metadata.clone()),
+    }
+}
+
+fn read_sidecar(path: &Path) -> Option<CachedProbeSidecar> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_sidecar(directory: &Path, key: &str, final_path: &Path, sidecar: &CachedProbeSidecar) {
+    let Ok(bytes) = serde_json::to_vec(sidecar) else {
+        return;
     };
-    Ok(ProfessionalPreview {
-        image: PreparedImage::from_decoded(decoded),
-        metadata,
-    })
+    let temp = directory.join(format!("{key}.{}.tmp.meta.json", Uuid::now_v7()));
+    let mut guard = TempFileGuard::new(temp.clone());
+    if fs::write(&temp, bytes).is_ok() && replace_file(&temp, final_path).is_ok() {
+        guard.disarm();
+    }
+}
+
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if to.exists() {
+                let _ = fs::remove_file(to);
+                fs::rename(from, to)
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 fn map_host_error(error: PluginHostError) -> ProfessionalDecodeError {
@@ -156,14 +249,13 @@ fn map_host_error(error: PluginHostError) -> ProfessionalDecodeError {
 }
 
 fn media_type(path: &Path) -> &'static str {
-    if path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(lumia_core::is_raw_image_extension)
-    {
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return "application/octet-stream";
+    };
+    if lumia_core::is_raw_image_extension(extension) {
         "image/x-camera-raw"
     } else {
-        "image/vnd.adobe.photoshop"
+        lumia_core::media_type_for_extension(extension)
     }
 }
 
@@ -191,6 +283,7 @@ fn validate_decode_result(
 fn load_valid_preview(
     path: &Path,
     expected_dimensions: Option<(u32, u32)>,
+    cancellation: &DecodeCancellation,
 ) -> Result<lumia_core::DecodedImage, ProfessionalDecodeError> {
     let mut signature = [0_u8; 8];
     fs::File::open(path)
@@ -199,8 +292,19 @@ fn load_valid_preview(
     if &signature != PNG_SIGNATURE {
         return Err(ProfessionalDecodeError::CorruptImage);
     }
-    let decoded = lumia_core::load_decoded_image_from_path(path)
-        .map_err(|_| ProfessionalDecodeError::CorruptImage)?;
+    let max_output_bytes = u64::from(MAX_PREVIEW_SIDE)
+        .saturating_mul(u64::from(MAX_PREVIEW_SIDE))
+        .saturating_mul(4);
+    let policy = DecodePolicy {
+        max_output_bytes,
+        max_alloc_bytes: max_output_bytes.saturating_mul(2),
+    };
+    let decoded = lumia_core::load_decoded_image_from_path_with_policy(path, policy, cancellation)
+        .map_err(|error| match error {
+            ImageLoadError::Cancelled => ProfessionalDecodeError::Cancelled,
+            ImageLoadError::MemoryLimit { .. } => ProfessionalDecodeError::ResourceLimit,
+            _ => ProfessionalDecodeError::CorruptImage,
+        })?;
     if decoded.width == 0
         || decoded.height == 0
         || decoded.width > MAX_PREVIEW_SIDE
@@ -213,41 +317,43 @@ fn load_valid_preview(
     Ok(decoded)
 }
 
-fn preview_cache_path(
-    path: &Path,
-    manifest: &PluginManifest,
-) -> Result<PathBuf, ProfessionalDecodeError> {
-    let directory = std::env::temp_dir()
-        .join("lumia")
-        .join("professional-previews");
-    fs::create_dir_all(&directory).map_err(|_| ProfessionalDecodeError::DecodeFailed)?;
-    prune_cache_to(&directory, PREVIEW_CACHE_BYTES, None)
-        .map_err(|_| ProfessionalDecodeError::DecodeFailed)?;
-    Ok(directory.join(format!("{:016x}.png", preview_cache_key(path, manifest)?)))
-}
-
 fn preview_cache_key(
     path: &Path,
     manifest: &PluginManifest,
-) -> Result<u64, ProfessionalDecodeError> {
+) -> Result<String, ProfessionalDecodeError> {
     let metadata = fs::metadata(path).map_err(|_| ProfessionalDecodeError::DecodeFailed)?;
-    let mut hasher = DefaultHasher::new();
-    path.canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .hash(&mut hasher);
-    metadata.len().hash(&mut hasher);
-    metadata.modified().ok().hash(&mut hasher);
-    manifest.id.hash(&mut hasher);
-    manifest.version.hash(&mut hasher);
-    MAX_PREVIEW_SIDE.hash(&mut hasher);
-    Ok(hasher.finish())
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let canonical_bytes = canonical.as_os_str().as_encoded_bytes();
+    let mut hasher = Sha256::new();
+    hasher.update((canonical_bytes.len() as u64).to_le_bytes());
+    hasher.update(canonical_bytes);
+    hasher.update(metadata.len().to_le_bytes());
+    match metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+    {
+        Some(duration) => {
+            hasher.update([1_u8]);
+            hasher.update(duration.as_secs().to_le_bytes());
+            hasher.update(duration.subsec_nanos().to_le_bytes());
+        }
+        None => hasher.update([0_u8]),
+    }
+    hasher.update((manifest.id.len() as u64).to_le_bytes());
+    hasher.update(manifest.id.as_bytes());
+    hasher.update((manifest.version.len() as u64).to_le_bytes());
+    hasher.update(manifest.version.as_bytes());
+    hasher.update(MAX_PREVIEW_SIDE.to_le_bytes());
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn prune_cache_to(
     directory: &Path,
     maximum_bytes: u64,
-    protected: Option<&Path>,
+    protected: &[&Path],
 ) -> std::io::Result<()> {
+    let now = SystemTime::now();
     let mut total = 0_u64;
     let mut entries = Vec::new();
     for entry in fs::read_dir(directory)? {
@@ -256,19 +362,27 @@ fn prune_cache_to(
         if !metadata.is_file() {
             continue;
         }
+        let path = entry.path();
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.contains(".tmp.") {
+            if now
+                .duration_since(modified)
+                .is_ok_and(|age| age > TEMP_GRACE_PERIOD)
+            {
+                let _ = fs::remove_file(path);
+            }
+            continue;
+        }
         total = total.saturating_add(metadata.len());
-        entries.push((
-            metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            metadata.len(),
-            entry.path(),
-        ));
+        entries.push((modified, metadata.len(), path));
     }
     entries.sort_by_key(|(modified, _, _)| *modified);
     for (_, bytes, path) in entries {
         if total <= maximum_bytes {
             break;
         }
-        if protected.is_some_and(|protected| protected == path) {
+        if protected.iter().any(|pinned| *pinned == path) {
             continue;
         }
         if fs::remove_file(path).is_ok() {
@@ -331,72 +445,5 @@ fn format_exposure_time(seconds: f64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use lumia_plugin_api::{PluginCapability, PluginGeoCoordinates, PluginPermission};
-
-    fn manifest(version: &str) -> PluginManifest {
-        PluginManifest {
-            id: "lumia.raw".into(),
-            name: "RAW".into(),
-            version: version.into(),
-            entry: "raw".into(),
-            capabilities: vec![PluginCapability::Probe, PluginCapability::DecodePreview],
-            permissions: vec![
-                PluginPermission::ReadInputPath,
-                PluginPermission::WriteTemporaryOutput,
-            ],
-            supported_inputs: vec!["image/x-camera-raw".into()],
-            supported_extensions: vec!["dng".into()],
-            supported_outputs: vec!["image/png".into()],
-            contributions: Default::default(),
-            assets: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn plugin_gps_metadata_preserves_map_coordinates() {
-        let exif = plugin_exif(Some(PluginImageMetadata {
-            geo_coordinates: Some(PluginGeoCoordinates {
-                latitude: -33.856_784_4,
-                longitude: 151.215_296_7,
-                altitude_meters: Some(12.5),
-            }),
-            ..PluginImageMetadata::default()
-        }));
-
-        let coordinates = exif.gps_coordinates.unwrap();
-        assert_eq!(coordinates.latitude_degrees(), -33.856_784_4);
-        assert_eq!(coordinates.longitude_degrees(), 151.215_296_7);
-        assert_eq!(exif.gps.as_deref(), Some("-33.856784, 151.215297, 12.5m"));
-    }
-
-    #[test]
-    fn cache_key_includes_plugin_version() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("sample.dng");
-        fs::write(&source, b"raw").unwrap();
-        assert_ne!(
-            preview_cache_key(&source, &manifest("1.0.0")).unwrap(),
-            preview_cache_key(&source, &manifest("1.0.1")).unwrap()
-        );
-    }
-
-    #[test]
-    fn output_contract_rejects_wrong_path_format_and_dimensions() {
-        let output = PathBuf::from("expected.png");
-        let result = DecodePreviewResult {
-            output: lumia_plugin_api::ImageOutput {
-                path: PathBuf::from("other.png"),
-                media_type: Some("image/jpeg".into()),
-            },
-            width: 0,
-            height: MAX_PREVIEW_SIDE + 1,
-            format_name: Some("DNG".into()),
-        };
-        assert_eq!(
-            validate_decode_result(&result, &output),
-            Err(ProfessionalDecodeError::DecodeFailed)
-        );
-    }
-}
+#[path = "professional_preview_tests.rs"]
+mod tests;

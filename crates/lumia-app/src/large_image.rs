@@ -19,6 +19,7 @@ const LARGE_IMAGE_TILE_DECODE_EDGE: u64 =
     (LARGE_IMAGE_TILE_SIZE + LARGE_IMAGE_TILE_GUTTER * 2) as u64;
 const LARGE_IMAGE_TILE_MAX_BYTES: u64 = LARGE_IMAGE_TILE_DECODE_EDGE.pow(2) * 4;
 const LARGE_IMAGE_TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const LARGE_IMAGE_PIXEL_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn should_decode_large_image(path: &Path, width: u32, height: u32) -> bool {
     let excluded = path
@@ -34,7 +35,7 @@ pub(crate) fn should_decode_large_image(path: &Path, width: u32, height: u32) ->
 }
 
 pub(crate) fn large_image_cache_dir() -> PathBuf {
-    std::env::temp_dir().join("lumia").join("large-images")
+    crate::util::private_cache_subdir("large-images")
 }
 
 pub(crate) struct LargeImageSession<T> {
@@ -50,6 +51,7 @@ pub(crate) struct LargeImageSession<T> {
     detail_error: Option<String>,
     active_tiles: usize,
     max_workers: usize,
+    pixel_budget_bytes: u64,
     pixel_budget: PixelBudget,
     retired_tiles: Vec<T>,
     raster_building: bool,
@@ -64,17 +66,18 @@ impl<T> Default for LargeImageSession<T> {
 
 impl<T> LargeImageSession<T> {
     pub(crate) fn new(tile_cache_bytes: usize) -> Self {
-        Self::with_worker_cap(
+        Self::with_limits(
             tile_cache_bytes,
             large_image_worker_count(
                 std::thread::available_parallelism()
                     .map(usize::from)
                     .unwrap_or(1),
             ),
+            LARGE_IMAGE_PIXEL_BUDGET_BYTES,
         )
     }
 
-    fn with_worker_cap(tile_cache_bytes: usize, max_workers: usize) -> Self {
+    fn with_limits(tile_cache_bytes: usize, max_workers: usize, pixel_budget_bytes: u64) -> Self {
         Self {
             path: None,
             generation: 0,
@@ -88,7 +91,8 @@ impl<T> LargeImageSession<T> {
             detail_error: None,
             active_tiles: 0,
             max_workers,
-            pixel_budget: PixelBudget::new(16 * 1024 * 1024),
+            pixel_budget_bytes,
+            pixel_budget: PixelBudget::new(pixel_budget_bytes),
             retired_tiles: Vec::new(),
             raster_building: false,
             view_geometry: None,
@@ -120,6 +124,7 @@ impl<T> LargeImageSession<T> {
         self.retired_tiles.extend(self.tiles.clear());
         self.detail_error = None;
         self.active_tiles = 0;
+        self.pixel_budget = PixelBudget::new(self.pixel_budget_bytes);
         self.raster_building = false;
         self.view_geometry = None;
     }
@@ -192,6 +197,11 @@ impl<T> LargeImageSession<T> {
             || self.prefetch_queue.contains(&coordinate)
     }
 
+    pub(crate) fn has_queued_tiles(&self) -> bool {
+        self.active_tiles < self.max_workers
+            && (!self.visible_queue.is_empty() || !self.prefetch_queue.is_empty())
+    }
+
     pub(crate) fn next_tile(&mut self) -> Option<TileCoordinate> {
         if self.active_tiles >= self.max_workers {
             return None;
@@ -203,6 +213,22 @@ impl<T> LargeImageSession<T> {
         self.pending.insert(coordinate);
         self.active_tiles += 1;
         Some(coordinate)
+    }
+
+    pub(crate) fn next_tile_with_permit(
+        &mut self,
+        bytes: u64,
+    ) -> Option<(TileCoordinate, DecodeCancellation, impl Send + 'static)> {
+        if !self.has_queued_tiles() {
+            return None;
+        }
+        let cancellation = self.cancellation.clone()?;
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let permit = self.pixel_budget.try_acquire(bytes)?;
+        let coordinate = self.next_tile()?;
+        Some((coordinate, cancellation, permit))
     }
 
     pub(crate) fn complete_tile(
@@ -230,13 +256,24 @@ impl<T> LargeImageSession<T> {
     }
 
     pub(crate) fn tile(&self, coordinate: &TileCoordinate) -> Option<&T> {
-        self.tiles.peek(coordinate)
+        self.tiles.get(coordinate)
     }
 
     pub(crate) fn record_detail_error(&mut self, generation: u64, message: String) {
         if self.generation == generation && self.path.is_some() {
             self.detail_error = Some(message);
         }
+    }
+
+    pub(crate) fn record_tile_error(
+        &mut self,
+        generation: u64,
+        error: &lumia_core::LargeImageError,
+    ) {
+        if matches!(error, lumia_core::LargeImageError::Cancelled) {
+            return;
+        }
+        self.record_detail_error(generation, error.to_string());
     }
 
     pub(crate) fn detail_error(&self) -> Option<&str> {
@@ -255,10 +292,6 @@ impl<T> LargeImageSession<T> {
         self.cancellation.clone()
     }
 
-    pub(crate) fn pixel_budget(&self) -> PixelBudget {
-        self.pixel_budget.clone()
-    }
-
     pub(crate) fn clear_tile_requests(&mut self) {
         self.view_geometry = None;
         self.visible_queue.clear();
@@ -268,6 +301,10 @@ impl<T> LargeImageSession<T> {
 
 impl LumiaApp {
     pub(crate) fn refresh_large_image_tiles(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.uses_magic_display() {
+            self.large_image.clear_tile_requests();
+            return;
+        }
         let Some(path) = self.image_path() else {
             return;
         };
@@ -314,24 +351,20 @@ impl LumiaApp {
     }
 
     pub(crate) fn start_large_image_tile_jobs(&mut self, cx: &mut Context<Self>) {
+        if self.uses_magic_display() {
+            return;
+        }
         let Some(raster) = self.large_image.raster() else {
-            if self.large_image.begin_raster_build() {
+            if self.large_image.is_preview_ready() && self.large_image.begin_raster_build() {
                 self.start_large_image_raster_build(cx);
             }
             return;
         };
-        while let Some(coordinate) = self.large_image.next_tile() {
-            let generation = self.large_image.generation();
-            let Some(cancellation) = self.large_image.cancellation() else {
-                return;
-            };
-            let Some(permit) = self
-                .large_image
-                .pixel_budget()
-                .try_acquire(LARGE_IMAGE_TILE_MAX_BYTES)
-            else {
-                return;
-            };
+        let generation = self.large_image.generation();
+        while let Some((coordinate, cancellation, permit)) = self
+            .large_image
+            .next_tile_with_permit(LARGE_IMAGE_TILE_MAX_BYTES)
+        {
             let raster = raster.clone();
             cx.spawn(async move |this, cx| {
                 let decoded = cx
@@ -355,8 +388,7 @@ impl LumiaApp {
                     let (tile, bytes) = match decoded {
                         Ok((tile, bytes)) => (Some(tile), bytes),
                         Err(error) => {
-                            this.large_image
-                                .record_detail_error(generation, error.to_string());
+                            this.large_image.record_tile_error(generation, &error);
                             (None, 0)
                         }
                     };
@@ -379,91 +411,5 @@ impl LumiaApp {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::{Path, PathBuf};
-
-    use lumia_core::{DecodeCancellation, TileCoordinate};
-
-    use super::*;
-
-    #[test]
-    fn large_raster_dispatch_excludes_plugin_and_heif_paths() {
-        assert!(should_decode_large_image(Path::new("wide.png"), 9000, 100));
-        assert!(should_decode_large_image(
-            Path::new("dense.webp"),
-            9000,
-            9000
-        ));
-        assert!(!should_decode_large_image(
-            Path::new("normal.jpg"),
-            1000,
-            800
-        ));
-        assert!(!should_decode_large_image(
-            Path::new("wide.heic"),
-            9000,
-            9000
-        ));
-        assert!(!should_decode_large_image(
-            Path::new("wide.psd"),
-            9000,
-            9000
-        ));
-    }
-
-    #[test]
-    fn beginning_a_new_session_cancels_and_rejects_the_old_generation() {
-        let mut session = LargeImageSession::<u8>::new(16);
-        let old_cancellation = DecodeCancellation::default();
-        session.begin(PathBuf::from("old.png"), 1, old_cancellation.clone());
-        session.mark_preview_ready(1);
-        assert!(session.is_preview_ready());
-
-        session.begin(PathBuf::from("new.png"), 2, DecodeCancellation::default());
-        assert!(old_cancellation.is_cancelled());
-        assert!(!session.mark_preview_ready(1));
-        assert!(!session.is_preview_ready());
-        assert!(session.matches(2, Path::new("new.png")));
-    }
-
-    #[test]
-    fn visible_tiles_are_queued_before_prefetch_without_duplicates() {
-        let mut session: LargeImageSession<u8> = LargeImageSession::with_worker_cap(16, usize::MAX);
-        session.begin(PathBuf::from("image.png"), 7, DecodeCancellation::default());
-        let a = TileCoordinate::new(0, 0, 0);
-        let b = TileCoordinate::new(0, 1, 0);
-        let c = TileCoordinate::new(0, 2, 0);
-        session.queue_tiles([a, b, a], [c, b]);
-        assert_eq!(session.next_tile(), Some(a));
-        assert_eq!(session.next_tile(), Some(b));
-        assert_eq!(session.next_tile(), Some(c));
-        assert_eq!(session.next_tile(), None);
-    }
-
-    #[test]
-    fn full_raster_build_is_started_only_on_demand() {
-        let mut session = LargeImageSession::<u8>::new(16);
-        session.begin(PathBuf::from("image.png"), 7, DecodeCancellation::default());
-        assert!(session.raster().is_none());
-        assert!(session.begin_raster_build());
-        assert!(!session.begin_raster_build());
-        session.finish_raster_build();
-        assert!(session.begin_raster_build());
-    }
-
-    #[test]
-    fn failed_tile_keeps_preview_and_successful_tiles_obey_lru_budget() {
-        let mut session = LargeImageSession::new(8);
-        session.begin(PathBuf::from("image.png"), 3, DecodeCancellation::default());
-        session.mark_preview_ready(3);
-        let a = TileCoordinate::new(0, 0, 0);
-        let b = TileCoordinate::new(0, 1, 0);
-        assert!(session.complete_tile(3, a, None, 0));
-        assert!(session.is_preview_ready());
-        assert!(session.complete_tile(3, a, Some(1_u8), 8));
-        assert!(session.complete_tile(3, b, Some(2_u8), 8));
-        assert!(session.tile(&a).is_none());
-        assert_eq!(session.tile(&b), Some(&2));
-        assert_eq!(session.drain_retired_tiles().collect::<Vec<_>>(), vec![1]);
-    }
-}
+#[path = "large_image_tests.rs"]
+mod tests;

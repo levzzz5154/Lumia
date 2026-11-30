@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::RenderImage;
@@ -43,6 +44,7 @@ impl PreparedImage {
 pub(crate) struct ImageLoadState {
     current_generation: u64,
     display_generation: u64,
+    display_path: Option<PathBuf>,
     pending_source_dimensions: Option<(u32, u32)>,
     display_source_dimensions: Option<(u32, u32)>,
     display_rotation_quarter_turns: u8,
@@ -50,6 +52,8 @@ pub(crate) struct ImageLoadState {
     rotated_image: Option<PreparedImage>,
     current_cancellation: Option<DecodeCancellation>,
     is_decoding: bool,
+    is_animated: bool,
+    animation_cancel_tx: Option<async_channel::Sender<()>>,
     file_metadata: Option<ImageFileMetadata>,
     retired_images: Vec<PreparedImage>,
 }
@@ -59,11 +63,37 @@ impl ImageLoadState {
         if let Some(cancellation) = self.current_cancellation.take() {
             cancellation.cancel();
         }
+        self.animation_cancel_tx = None;
+        self.is_animated = false;
         self.current_generation = self.current_generation.wrapping_add(1);
         self.pending_source_dimensions = None;
         self.file_metadata = None;
         self.is_decoding = false;
         self.current_generation
+    }
+
+    pub(crate) fn begin_animation(
+        &mut self,
+        generation: u64,
+    ) -> Option<async_channel::Receiver<()>> {
+        if !self.is_current(generation) {
+            return None;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        self.animation_cancel_tx = Some(tx);
+        self.is_animated = true;
+        Some(rx)
+    }
+
+    pub(crate) fn end_animation(&mut self, generation: u64) {
+        if self.is_current(generation) {
+            self.is_animated = false;
+            self.animation_cancel_tx = None;
+        }
+    }
+
+    pub(crate) fn is_animated(&self) -> bool {
+        self.is_animated
     }
 
     pub(crate) fn begin_decode(&mut self, generation: u64) -> Option<DecodeCancellation> {
@@ -135,6 +165,24 @@ impl ImageLoadState {
         true
     }
 
+    pub(crate) fn set_display_path(&mut self, generation: u64, path: Option<PathBuf>) {
+        if self.is_current(generation) {
+            self.display_path = path;
+        }
+    }
+
+    pub(crate) fn display_path(&self) -> Option<&Path> {
+        self.display_path.as_deref()
+    }
+
+    pub(crate) fn display_rotation_quarter_turns(&self, quarter_turns: u8) -> u8 {
+        if self.is_transitioning() {
+            self.display_rotation_quarter_turns % 4
+        } else {
+            quarter_turns % 4
+        }
+    }
+
     pub(crate) fn current_image(&self) -> Option<&PreparedImage> {
         self.current_image.as_ref()
     }
@@ -188,7 +236,10 @@ impl ImageLoadState {
 
     pub(crate) fn clear_display_images(&mut self) {
         self.retire_display_images();
+        self.display_path = None;
         self.display_source_dimensions = None;
+        self.animation_cancel_tx = None;
+        self.is_animated = false;
     }
 
     fn retire_display_images(&mut self) {

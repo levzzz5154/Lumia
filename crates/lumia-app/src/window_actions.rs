@@ -22,7 +22,7 @@ impl LumiaApp {
 
     pub(crate) fn toggle_window_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.toggle_fullscreen();
-        self.ui.is_fullscreen = !self.ui.is_fullscreen;
+        self.ui.context_menu_position = None;
         cx.notify();
     }
 
@@ -38,9 +38,8 @@ impl LumiaApp {
         if self.is_viewer_blocked() {
             return;
         }
-        if self.ui.is_fullscreen || window.is_fullscreen() {
+        if window.is_fullscreen() {
             window.toggle_fullscreen();
-            self.ui.is_fullscreen = false;
             cx.notify();
         }
     }
@@ -78,6 +77,9 @@ impl LumiaApp {
     pub(crate) fn open_settings_panel_to(&mut self, group: SettingsGroup, cx: &mut Context<Self>) {
         self.stop_slideshow(cx);
         self.close_plugin_session(cx);
+        self.comfy.resize_drag = None;
+        self.comfy.is_panning = false;
+        self.comfy.last_mouse_pos = None;
         self.ui.show_settings_panel = true;
         self.ui.active_settings_group = group;
         self.ui.file_associations.initialized = false;
@@ -115,6 +117,19 @@ impl LumiaApp {
         let viewport_height = f32::from(viewport_size.height);
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
+        if self.editing.crop_drag.is_some() {
+            if event.dragging() {
+                if let Some((display_width, _)) = self.scaled_image_size(window) {
+                    let scale = display_width / self.editing.source_width.max(1) as f32;
+                    if scale > 0.0 {
+                        self.update_crop_drag(event, scale, cx);
+                    }
+                }
+                return;
+            }
+            self.editing.crop_drag = None;
+            cx.notify();
+        }
         if let Some(drag) = self.comfy.resize_drag {
             if event.dragging() {
                 match drag {

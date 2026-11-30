@@ -217,6 +217,7 @@ pub(super) fn open_default_apps_settings() -> anyhow::Result<()> {
 }
 
 pub(super) fn open_url_in_browser(url: &str) -> anyhow::Result<()> {
+    crate::shell::validate_http_url(url)?;
     let operation = wide_null("open");
     let uri = wide_null(url);
     let result = unsafe {
@@ -235,12 +236,62 @@ pub(super) fn open_url_in_browser(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(super) fn launch_verified_installer(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        is_allowed_windows_installer(path),
+        "refusing to launch unsupported installer file {}",
+        path.display()
+    );
+    let operation = wide_null("open");
+    let target = wide_null_os(path.as_os_str());
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        bail!(
+            "Windows rejected launching verified installer {} ({result:?})",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn open_file_location(path: &Path) -> anyhow::Result<()> {
-    std::process::Command::new("explorer")
+    let explorer = explorer_executable()?;
+    std::process::Command::new(&explorer)
         .arg(format!("/select,{}", path.display()))
         .spawn()
-        .with_context(|| format!("launch explorer /select,{}", path.display()))?;
+        .with_context(|| format!("launch {} /select,{}", explorer.display(), path.display()))?;
     Ok(())
+}
+
+fn explorer_executable() -> anyhow::Result<std::path::PathBuf> {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("WINDIR").filter(|value| !value.is_empty()))
+        .context("SystemRoot environment variable is not set")?;
+    let explorer = std::path::PathBuf::from(root).join("explorer.exe");
+    anyhow::ensure!(
+        explorer.is_file(),
+        "Windows Explorer executable not found at {}",
+        explorer.display()
+    );
+    Ok(explorer)
+}
+
+fn is_allowed_windows_installer(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("msi"))
 }
 
 fn apply_registry_plan(plan: &RegistryPlan) -> anyhow::Result<()> {
@@ -381,15 +432,19 @@ fn notify_associations_changed() {
 }
 
 fn wide_null(value: &str) -> Vec<u16> {
-    std::ffi::OsStr::new(value)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    wide_null_os(std::ffi::OsStr::new(value))
+}
+
+fn wide_null_os(value: &std::ffi::OsStr) -> Vec<u16> {
+    value.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_legacy_program_files_reference;
+    use super::{
+        is_allowed_windows_installer, is_legacy_program_files_reference, open_url_in_browser,
+    };
+    use std::path::Path;
 
     #[test]
     fn recognizes_only_legacy_program_files_lumia_paths() {
@@ -405,5 +460,26 @@ mod tests {
         assert!(!is_legacy_program_files_reference(
             r#""C:\Program Files\Other\lumia-app.exe" "%1""#
         ));
+    }
+
+    #[test]
+    fn open_url_in_browser_rejects_local_executables_and_unc_paths() {
+        assert!(open_url_in_browser(r"C:\Windows\System32\calc.exe").is_err());
+        assert!(open_url_in_browser(r"\\attacker\share\evil.bat").is_err());
+        assert!(open_url_in_browser("file:///C:/evil.msi").is_err());
+    }
+
+    #[test]
+    fn windows_installer_check_accepts_only_absolute_exe_or_msi() {
+        assert!(is_allowed_windows_installer(Path::new(
+            r"C:\Users\Ada\AppData\Local\lumia\updates\Lumia-Setup-0.2.3-x64.exe"
+        )));
+        assert!(is_allowed_windows_installer(Path::new(
+            r"C:\Users\Ada\AppData\Local\lumia\updates\Lumia.MSI"
+        )));
+        assert!(!is_allowed_windows_installer(Path::new("Lumia-Setup.exe")));
+        assert!(!is_allowed_windows_installer(Path::new(
+            r"C:\Users\Ada\script.bat"
+        )));
     }
 }

@@ -203,7 +203,8 @@ impl LumiaApp {
         let language = self.settings.language;
         let plugin_id = plugin.id.clone();
         let install_handle = self.self_handle.clone();
-        let busy = self.community_plugins.status.is_busy();
+        let busy =
+            self.community_plugins.status.is_busy() || self.plugin_management.status.is_busy();
         let version_text = plugin
             .versions
             .iter()
@@ -284,8 +285,6 @@ impl LumiaApp {
             .text_xs()
             .text_color(rgb(if button_disabled {
                 palette.muted_text
-            } else if button_primary {
-                palette.text
             } else {
                 palette.text
             }))
@@ -293,12 +292,12 @@ impl LumiaApp {
                 button
                     .cursor_pointer()
                     .hover(move |style| style.bg(rgb(palette.button_hover)))
-            })
-            .on_click(move |_, _, cx| {
-                let install_id = install_id.clone();
-                let _ = install_handle.update(cx, |this, cx| {
-                    this.install_community_plugin(install_id, cx);
-                });
+                    .on_click(move |_, _, cx| {
+                        let install_id = install_id.clone();
+                        let _ = install_handle.update(cx, |this, cx| {
+                            this.install_community_plugin(install_id, cx);
+                        });
+                    })
             })
             .child(div().truncate().child(button_label));
 

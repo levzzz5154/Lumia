@@ -155,6 +155,10 @@ impl LumiaApp {
             } => {
                 let decrement = (value - step).max(min);
                 let increment = (value + step).min(max);
+                let can_decrement =
+                    enabled && !panel_busy && slider_can_decrement(value, min, step);
+                let can_increment =
+                    enabled && !panel_busy && slider_can_increment(value, max, step);
                 div()
                     .flex()
                     .flex_col()
@@ -175,7 +179,7 @@ impl LumiaApp {
                                 "−",
                                 id.clone(),
                                 decrement,
-                                enabled && !panel_busy && value > min,
+                                can_decrement,
                                 palette,
                                 cx,
                             ))
@@ -191,7 +195,7 @@ impl LumiaApp {
                                 "+",
                                 id,
                                 increment,
-                                enabled && !panel_busy && value < max,
+                                can_increment,
                                 palette,
                                 cx,
                             )),
@@ -218,7 +222,7 @@ impl LumiaApp {
                     .child(div().flex().gap_2().children(colors.map(|color| {
                         let control_id = id.clone();
                         div()
-                            .id(format!("plugin-color-{color}"))
+                            .id(format!("plugin-color-{id}-{color}"))
                             .size(px(28.0))
                             .rounded_full()
                             .border_2()
@@ -243,12 +247,7 @@ impl LumiaApp {
                     })))
                     .into_any_element()
             }
-            PanelControl::Text {
-                label,
-                value,
-                enabled: _,
-                ..
-            } => div()
+            PanelControl::Text { label, value, .. } => div()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -401,6 +400,14 @@ pub(crate) fn plugin_icon(
         .into_any_element()
 }
 
+fn slider_can_decrement(value: f32, min: f32, step: f32) -> bool {
+    value > min + step.abs() * 0.01
+}
+
+fn slider_can_increment(value: f32, max: f32, step: f32) -> bool {
+    value < max - step.abs() * 0.01
+}
+
 fn parse_color(value: &str) -> Option<u32> {
     u32::from_str_radix(value.strip_prefix('#')?, 16).ok()
 }
@@ -413,5 +420,13 @@ mod tests {
     fn plugin_color_parser_accepts_css_hex() {
         assert_eq!(parse_color("#ff3b30"), Some(0xff3b30));
         assert_eq!(parse_color("ff3b30"), None);
+    }
+
+    #[test]
+    fn slider_boundary_checks_tolerate_float_rounding_noise() {
+        assert!(!slider_can_decrement(0.100_000_01, 0.1, 0.1));
+        assert!(slider_can_decrement(0.2, 0.1, 0.1));
+        assert!(!slider_can_increment(0.999_999_94, 1.0, 0.1));
+        assert!(slider_can_increment(0.9, 1.0, 0.1));
     }
 }

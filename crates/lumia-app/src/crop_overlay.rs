@@ -6,7 +6,7 @@ use gpui_kit::{
 use lumia_core::CropRect;
 
 use crate::app::LumiaApp;
-use crate::editing::{CropDrag, CropDragKind, EditMode};
+use crate::editing::{CropCorner, CropDrag, CropDragKind, EditMode};
 use crate::palette::Palette;
 
 const HANDLE_SIZE: f32 = 12.0;
@@ -110,13 +110,13 @@ impl LumiaApp {
                         )
                         .children(
                             [
-                                CropDragKind::TopLeft,
-                                CropDragKind::TopRight,
-                                CropDragKind::BottomLeft,
-                                CropDragKind::BottomRight,
+                                CropCorner::TopLeft,
+                                CropCorner::TopRight,
+                                CropCorner::BottomLeft,
+                                CropCorner::BottomRight,
                             ]
                             .into_iter()
-                            .map(|kind| self.render_crop_handle(kind, palette, cx)),
+                            .map(|corner| self.render_crop_handle(corner, palette, cx)),
                         ),
                 )
                 .into_any_element(),
@@ -125,16 +125,15 @@ impl LumiaApp {
 
     fn render_crop_handle(
         &self,
-        kind: CropDragKind,
+        corner: CropCorner,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let id = match kind {
-            CropDragKind::TopLeft => "crop-handle-top-left",
-            CropDragKind::TopRight => "crop-handle-top-right",
-            CropDragKind::BottomLeft => "crop-handle-bottom-left",
-            CropDragKind::BottomRight => "crop-handle-bottom-right",
-            CropDragKind::Move => unreachable!(),
+        let id = match corner {
+            CropCorner::TopLeft => "crop-handle-top-left",
+            CropCorner::TopRight => "crop-handle-top-right",
+            CropCorner::BottomLeft => "crop-handle-bottom-left",
+            CropCorner::BottomRight => "crop-handle-bottom-right",
         };
         let mut handle = div()
             .id(id)
@@ -150,23 +149,22 @@ impl LumiaApp {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.begin_crop_drag(kind, event, cx);
+                    this.begin_crop_drag(CropDragKind::Resize(corner), event, cx);
                 }),
             );
-        handle = match kind {
-            CropDragKind::TopLeft => handle
+        handle = match corner {
+            CropCorner::TopLeft => handle
                 .left(px(-HANDLE_SIZE / 2.0))
                 .top(px(-HANDLE_SIZE / 2.0)),
-            CropDragKind::TopRight => handle
+            CropCorner::TopRight => handle
                 .right(px(-HANDLE_SIZE / 2.0))
                 .top(px(-HANDLE_SIZE / 2.0)),
-            CropDragKind::BottomLeft => handle
+            CropCorner::BottomLeft => handle
                 .left(px(-HANDLE_SIZE / 2.0))
                 .bottom(px(-HANDLE_SIZE / 2.0)),
-            CropDragKind::BottomRight => handle
+            CropCorner::BottomRight => handle
                 .right(px(-HANDLE_SIZE / 2.0))
                 .bottom(px(-HANDLE_SIZE / 2.0)),
-            CropDragKind::Move => unreachable!(),
         };
         handle.into_any_element()
     }
@@ -187,13 +185,18 @@ impl LumiaApp {
         cx.notify();
     }
 
-    fn update_crop_drag(&mut self, event: &MouseMoveEvent, scale: f32, cx: &mut Context<Self>) {
+    pub(crate) fn update_crop_drag(
+        &mut self,
+        event: &MouseMoveEvent,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) {
         let Some(drag) = self.editing.crop_drag else {
             return;
         };
         let dx = (f32::from(event.position.x) - drag.start_x) / scale;
         let dy = (f32::from(event.position.y) - drag.start_y) / scale;
-        self.editing.crop_rect = updated_crop_rect(
+        let updated = updated_crop_rect(
             drag,
             dx,
             dy,
@@ -203,6 +206,10 @@ impl LumiaApp {
                 .crop_aspect
                 .ratio(self.editing.source_width, self.editing.source_height),
         );
+        if updated != self.editing.crop_rect {
+            self.editing.crop_rect = updated;
+            self.editing.dirty = true;
+        }
         cx.notify();
     }
 }
@@ -216,39 +223,36 @@ fn updated_crop_rect(
     ratio: Option<f32>,
 ) -> CropRect {
     let start = drag.start_rect;
-    if drag.kind == CropDragKind::Move {
-        return CropRect::new(
-            (start.x as f32 + dx)
-                .round()
-                .clamp(0.0, image_width.saturating_sub(start.width) as f32) as u32,
-            (start.y as f32 + dy)
-                .round()
-                .clamp(0.0, image_height.saturating_sub(start.height) as f32) as u32,
-            start.width,
-            start.height,
-        );
-    }
+    let corner = match drag.kind {
+        CropDragKind::Move => {
+            return CropRect::new(
+                (start.x as f32 + dx)
+                    .round()
+                    .clamp(0.0, image_width.saturating_sub(start.width) as f32)
+                    as u32,
+                (start.y as f32 + dy)
+                    .round()
+                    .clamp(0.0, image_height.saturating_sub(start.height) as f32)
+                    as u32,
+                start.width,
+                start.height,
+            );
+        }
+        CropDragKind::Resize(corner) => corner,
+    };
 
     let left = start.x as f32;
     let top = start.y as f32;
     let right = left + start.width as f32;
     let bottom = top + start.height as f32;
-    let (anchor_x, anchor_y, moving_x, moving_y) = match drag.kind {
-        CropDragKind::TopLeft => (right, bottom, left + dx, top + dy),
-        CropDragKind::TopRight => (left, bottom, right + dx, top + dy),
-        CropDragKind::BottomLeft => (right, top, left + dx, bottom + dy),
-        CropDragKind::BottomRight => (left, top, right + dx, bottom + dy),
-        CropDragKind::Move => unreachable!(),
+    let (anchor_x, anchor_y, moving_x, moving_y) = match corner {
+        CropCorner::TopLeft => (right, bottom, left + dx, top + dy),
+        CropCorner::TopRight => (left, bottom, right + dx, top + dy),
+        CropCorner::BottomLeft => (right, top, left + dx, bottom + dy),
+        CropCorner::BottomRight => (left, top, right + dx, bottom + dy),
     };
     let mut width = (moving_x - anchor_x).abs().max(1.0);
     let mut height = (moving_y - anchor_y).abs().max(1.0);
-    if let Some(ratio) = ratio {
-        if width / height > ratio {
-            width = height * ratio;
-        } else {
-            height = width / ratio;
-        }
-    }
     let moving_left = moving_x < anchor_x;
     let moving_top = moving_y < anchor_y;
     let max_width = if moving_left {
@@ -263,9 +267,19 @@ fn updated_crop_rect(
         image_height as f32 - anchor_y
     }
     .max(1.0);
-    let scale = (max_width / width).min(max_height / height).min(1.0);
-    width = (width * scale).max(1.0);
-    height = (height * scale).max(1.0);
+    if let Some(ratio) = ratio {
+        if width / height > ratio {
+            width = height * ratio;
+        } else {
+            height = width / ratio;
+        }
+        let scale = (max_width / width).min(max_height / height).min(1.0);
+        width = (width * scale).max(1.0);
+        height = (height * scale).max(1.0);
+    } else {
+        width = width.min(max_width).max(1.0);
+        height = height.min(max_height).max(1.0);
+    }
     let x = if moving_left {
         anchor_x - width
     } else {
@@ -312,7 +326,7 @@ mod tests {
     fn locked_corner_drag_preserves_ratio_and_bounds() {
         let rect = updated_crop_rect(
             CropDrag {
-                kind: CropDragKind::BottomRight,
+                kind: CropDragKind::Resize(CropCorner::BottomRight),
                 start_x: 0.0,
                 start_y: 0.0,
                 start_rect: CropRect::new(0, 0, 40, 20),
@@ -324,5 +338,24 @@ mod tests {
             Some(2.0),
         );
         assert_eq!((rect.width, rect.height), (100, 50));
+    }
+
+    #[test]
+    fn free_corner_drag_clamps_axes_independently() {
+        let rect = updated_crop_rect(
+            CropDrag {
+                kind: CropDragKind::Resize(CropCorner::BottomRight),
+                start_x: 0.0,
+                start_y: 0.0,
+                start_rect: CropRect::new(10, 10, 40, 40),
+            },
+            200.0,
+            10.0,
+            100,
+            100,
+            None,
+        );
+        // X is clamped to 100 - 10 = 90 while Y stays at 40 + 10 = 50 (not shrunk).
+        assert_eq!(rect, CropRect::new(10, 10, 90, 50));
     }
 }

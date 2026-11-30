@@ -153,6 +153,44 @@ fn filtered(position: vec4<f32>) -> vec4<f32> {
 }
 
 @fragment
+fn fs_pre_reduce(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let dst = floor(position.xy);
+    let scale_x = params.source_len / params.target_len;
+    let scale_y = params.grid_source_len / params.grid_target_len;
+    let x0 = dst.x * scale_x;
+    let x1 = (dst.x + 1.0) * scale_x;
+    let y0 = dst.y * scale_y;
+    let y1 = (dst.y + 1.0) * scale_y;
+    let max_x = i32(params.source_len) - 1;
+    let max_y = i32(params.grid_source_len) - 1;
+    let ix0 = clamp(i32(floor(x0)), 0, max_x);
+    let ix1 = clamp(i32(ceil(x1)) - 1, ix0, max_x);
+    let iy0 = clamp(i32(floor(y0)), 0, max_y);
+    let iy1 = clamp(i32(ceil(y1)) - 1, iy0, max_y);
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var sy = iy0; sy <= iy1; sy++) {
+        let wy = max(0.0, min(f32(sy + 1), y1) - max(f32(sy), y0));
+        for (var sx = ix0; sx <= ix1; sx++) {
+            let wx = max(0.0, min(f32(sx + 1), x1) - max(f32(sx), x0));
+            let w = wx * wy;
+            if (w > 0.0) {
+                var texel = textureLoad(input, vec2<i32>(sx, sy), 0);
+                if (params.premultiply != 0u) {
+                    texel = vec4<f32>(texel.rgb * texel.a, texel.a);
+                }
+                sum += texel * w;
+                total += w;
+            }
+        }
+    }
+    if (total <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    return sum / total;
+}
+
+@fragment
 fn fs_first(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     return filtered(position);
 }
@@ -163,10 +201,11 @@ fn fs_first(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 fn fs_second(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let color = filtered(position);
     let alpha = clamp(color.a, 0.0, 1.0);
-    if (alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    var rgb = clamp(color.rgb / color.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    var rgb = select(
+        vec3<f32>(0.0),
+        clamp(color.rgb / max(color.a, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0)),
+        alpha > 0.0,
+    );
     if (params.grid != 0u) {
         let texel = floor(position.xy);
         var along = texel.x;
@@ -183,19 +222,26 @@ fn fs_second(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             params.grid_source_len / params.grid_target_len,
         );
         if (on_line) {
+            if (alpha <= 0.0) {
+                return vec4<f32>(0.5, 0.5, 0.5, 0.28);
+            }
             // Pull towards the opposite of the pixel's own brightness so the
             // line reads on both light and dark content.
             let luminance = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
             rgb = mix(rgb, vec3<f32>(step(luminance, 0.5)), 0.28);
         }
     }
+    if (alpha <= 0.0) {
+        return vec4<f32>(0.0);
+    }
     return vec4<f32>(rgb, alpha);
 }
 
 // Whether `target_index` is the last target texel of a source texel. Adjacent
 // texels evaluate the same product for their shared edge, so every boundary
-// lands on exactly one of them. The nudge absorbs the GPU's inexact division
-// in `scale`; the grid is only drawn while texels are far wider than it.
+// lands on exactly one of them. The epsilon absorbs float division rounding
+// without drifting 1px early at extreme zoom levels.
 fn ends_source_texel(target_index: f32, scale: f32) -> bool {
-    return floor((target_index + 1.0) * scale + 0.01) != floor(target_index * scale + 0.01);
+    let eps = min(1e-4, scale * 0.25);
+    return floor((target_index + 1.0) * scale + eps) != floor(target_index * scale + eps);
 }

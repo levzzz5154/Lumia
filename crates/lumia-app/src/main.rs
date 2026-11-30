@@ -31,6 +31,8 @@ mod editing_export;
 mod editing_panel;
 mod file_association_actions;
 mod file_association_state;
+#[cfg(target_os = "windows")]
+mod first_launch;
 mod gpu_display;
 mod gpu_resample;
 mod gpu_resample_pass;
@@ -42,17 +44,15 @@ mod image_metadata;
 mod image_overview;
 mod large_image;
 mod large_image_render;
+mod layout;
 mod load_state;
 mod location;
 mod magic_display;
 mod palette;
 mod persistence;
 mod platform_open;
-mod plugin_catalog;
 mod plugin_controls;
-mod plugin_installation;
 mod plugin_management;
-mod plugin_package;
 mod plugin_panel;
 mod plugin_state;
 mod preferences;
@@ -88,31 +88,7 @@ use gpui_kit::{actions, Action};
 use lumia_core::{Language, ResampleFilter, ThemeAccent};
 use serde::Deserialize;
 
-pub(crate) const STATUS_BAR_HEIGHT: f32 = 36.0;
-pub(crate) const STATUS_CONTROL_HEIGHT: f32 = 24.0;
-/// Small gap between a status-bar popup and the bar's top edge.
-pub(crate) const STATUS_MENU_GAP: f32 = 4.0;
-/// Distance from the status bar's bottom edge to the bottom edge of popups
-/// anchored to the bar, so they clear the bar with a gap.
-pub(crate) const STATUS_MENU_BOTTOM: f32 = STATUS_BAR_HEIGHT + STATUS_MENU_GAP;
-/// Distance from a status-bar control's bottom edge to the bottom edge of its
-/// popup, lifting it clear of the bar's top edge with a gap.
-pub(crate) const STATUS_MENU_CONTROL_OFFSET: f32 =
-    STATUS_CONTROL_HEIGHT + (STATUS_BAR_HEIGHT - STATUS_CONTROL_HEIGHT) / 2.0 + STATUS_MENU_GAP;
-pub(crate) const EDIT_PANEL_WIDTH: f32 = 320.0;
-pub(crate) const PLUGIN_PANEL_WIDTH: f32 = 288.0;
-pub(crate) const ZOOM_BUTTON_WIDTH: f32 = 80.0;
-pub(crate) const ZOOM_MENU_WIDTH: f32 = 148.0;
-pub(crate) const ZOOM_MENU_RIGHT: f32 = 48.0;
-pub(crate) const ZOOM_MENU_ITEM_HEIGHT: f32 = 28.0;
-pub(crate) const ZOOM_MENU_HEIGHT: f32 = 16.0 + 9.0 * ZOOM_MENU_ITEM_HEIGHT;
-pub(crate) const ZOOM_MENU_HOVER_MARGIN: f32 = 12.0;
-pub(crate) const EDIT_MENU_WIDTH: f32 = 184.0;
-pub(crate) const EDIT_MENU_ITEM_HEIGHT: f32 = 30.0;
-/// Height of the edit menu popup, including padding and room for the
-/// "unavailable" note, used to size its hover keep-open zone.
-pub(crate) const EDIT_MENU_HEIGHT: f32 = 16.0 + 3.0 * EDIT_MENU_ITEM_HEIGHT;
-pub(crate) const APP_TITLE: &str = "Lumia";
+pub(crate) use layout::*;
 
 #[derive(Action, Clone, PartialEq, Eq, Deserialize)]
 #[action(namespace = lumia, no_json)]
@@ -171,7 +147,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         cli::CliCommand::VerifyPluginPackage(path) => {
-            let package = plugin_package::verify_official_package_file(&path)?;
+            let package = lumia_plugin_host::verify_official_package_file(&path)?;
             println!(
                 "Verified signed plugin package {} {} for {}/{}.",
                 package.manifest.plugin_id,
@@ -198,58 +174,8 @@ fn main() -> anyhow::Result<()> {
         cli::CliCommand::OpenFile(path) => bootstrap::run_gui(Some(path)),
         cli::CliCommand::Normal => {
             #[cfg(target_os = "windows")]
-            ensure_file_associations_on_first_launch();
-            #[cfg(target_os = "windows")]
-            ensure_svg_thumbnail_handler();
+            first_launch::run_windows_first_launch_checks();
             bootstrap::run_gui(None)
         }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn ensure_file_associations_on_first_launch() {
-    match shell::query_file_associations() {
-        Ok(snapshot) if snapshot.configured => {}
-        _ => {
-            let extensions = lumia_core::supported_image_extensions()
-                .iter()
-                .map(|ext| (*ext).to_string())
-                .collect::<std::collections::BTreeSet<_>>();
-            if let Err(err) = shell::apply_file_associations(&extensions) {
-                log_windows_error("first_launch_file_associations", &err);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn ensure_svg_thumbnail_handler() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(exe_dir) = exe.parent() else {
-        return;
-    };
-    if shell::svg_thumbnail_handler_configured() {
-        return;
-    }
-    // Only register when the provider DLL actually ships next to the app; a
-    // bare executable (or a stripped portable copy) is not the right time to
-    // point Explorer at a missing server.
-    if !exe_dir.join("lumia_svg_thumbnail.dll").is_file() {
-        return;
-    }
-    if let Err(err) = shell::register_svg_thumbnail_handler() {
-        log_windows_error("first_launch_svg_thumbnail_handler", &err);
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn log_windows_error(context: &str, error: &anyhow::Error) {
-    let message = format!("[{context}] {error}\n");
-    if let Ok(temp) = std::env::var("TEMP") {
-        let dir = std::path::PathBuf::from(temp).join("Lumia");
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("debug.log"), message);
     }
 }

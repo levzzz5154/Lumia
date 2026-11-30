@@ -123,6 +123,21 @@ impl LumiaApp {
     pub(crate) fn is_viewer_blocked(&self) -> bool {
         self.ui.show_settings_panel || self.editing.mode.is_some()
     }
+
+    /// Width of the currently open right-hand side panel (Edit, Plugin, or
+    /// ComfyUI workflow), used as the single source of truth for both viewer
+    /// layout calculations and context-menu clamping.
+    pub(crate) fn right_panel_width(&self) -> f32 {
+        if self.editing.mode.is_some() {
+            crate::EDIT_PANEL_WIDTH
+        } else if self.plugins.active.is_some() {
+            crate::PLUGIN_PANEL_WIDTH
+        } else if self.comfy.panel_open && !self.comparison_active() {
+            self.comfy.panel_width
+        } else {
+            0.0
+        }
+    }
 }
 
 impl Focusable for LumiaApp {

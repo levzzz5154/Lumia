@@ -175,6 +175,7 @@ pub(super) fn lookup(key: TextKey) -> &'static str {
         TextKey::ReleaseNotes => "Release notes",
         TextKey::OpenReleasesPage => "Open releases page",
         TextKey::CheckUpdatesOnStartup => "Check for updates on startup",
+        TextKey::LoadCommunityIndexOnStartup => "Load community plugin catalog on startup",
         TextKey::DownloadAndInstall => "Download and Install",
         TextKey::SkipUpdate => "Skip this update",
         TextKey::InstallingUpdate => "Installing...",

@@ -1,5 +1,4 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder;
@@ -7,13 +6,14 @@ use gpui_kit::{
     div, px, rgb, AnyElement, ColorExt as _, Context, FontWeight, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled,
 };
-use lumia_core::{ComfyNodeMode, ComfyWorkflow};
 
 use crate::app::LumiaApp;
 use crate::comfy_workflow::{ComfyResizeDrag, COMFY_PANEL_WIDE_WIDTH, COMFY_PANEL_WIDTH};
-use crate::comfy_workflow_graph::{prompt_role_color, truncate_single_line};
 use crate::palette::Palette;
 use crate::STATUS_BAR_HEIGHT;
+
+#[path = "comfy_workflow_prompts.rs"]
+mod prompts;
 
 impl LumiaApp {
     pub(crate) fn render_comfy_workflow_panel(
@@ -106,7 +106,9 @@ impl LumiaApp {
                 .flex_col()
                 .overflow_hidden()
                 .children(self.render_comfy_bbox_source_bar(workflow, palette))
-                .children(show_prompts.then(|| self.render_comfy_prompts_strip(workflow, palette, cx)))
+                .children(
+                    show_prompts.then(|| self.render_comfy_prompts_strip(workflow, palette, cx)),
+                )
                 .children(show_prompts.then_some(top_divider))
                 .child(self.render_comfy_graph_canvas(workflow, palette, cx))
                 .child(bottom_divider)
@@ -157,7 +159,11 @@ impl LumiaApp {
 
     fn render_comfy_header(&self, palette: Palette) -> AnyElement {
         let node_count = self.comfy.workflow.as_ref().map_or(0, |wf| wf.nodes.len());
-        let prompt_count = self.comfy.workflow.as_ref().map_or(0, |wf| wf.prompts.len());
+        let prompt_count = self
+            .comfy
+            .workflow
+            .as_ref()
+            .map_or(0, |wf| wf.prompts.len());
         let bbox_count = self.comfy_bbox_count();
         let has_json = self
             .comfy
@@ -191,7 +197,12 @@ impl LumiaApp {
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("ComfyUI"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("ComfyUI"),
+                    )
                     .when(node_count > 0, |row| {
                         row.child(
                             div()
@@ -221,12 +232,17 @@ impl LumiaApp {
                                 .items_center()
                                 .text_xs()
                                 .cursor_pointer()
-                                .bg(gpui_kit::white().opacity(if show_prompts { 0.14 } else { 0.04 }))
+                                .bg(gpui_kit::white().opacity(if show_prompts {
+                                    0.14
+                                } else {
+                                    0.04
+                                }))
                                 .hover(|s| s.bg(gpui_kit::white().opacity(0.18)))
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                     cx.stop_propagation();
                                     let _ = h_prompts.update(cx, |this, cx| {
-                                        this.comfy.show_prompts_strip = !this.comfy.show_prompts_strip;
+                                        this.comfy.show_prompts_strip =
+                                            !this.comfy.show_prompts_strip;
                                         cx.notify();
                                     });
                                 })
@@ -339,16 +355,22 @@ impl LumiaApp {
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                     cx.stop_propagation();
                                     let _ = h_copy.update(cx, |this, cx| {
-                                        if let Some(json) = this.comfy.workflow.as_ref().and_then(|wf| {
-                                            wf.raw_workflow_json
-                                                .clone()
-                                                .or_else(|| wf.raw_prompt_json.clone())
-                                        }) {
+                                        if let Some(json) =
+                                            this.comfy.workflow.as_ref().and_then(|wf| {
+                                                wf.raw_workflow_json
+                                                    .clone()
+                                                    .or_else(|| wf.raw_prompt_json.clone())
+                                            })
+                                        {
                                             this.copy_comfy_text("json", json, cx);
                                         }
                                     });
                                 })
-                                .child(if copied_json { "Copied ✓" } else { "Copy JSON" }),
+                                .child(if copied_json {
+                                    "Copied ✓"
+                                } else {
+                                    "Copy JSON"
+                                }),
                         )
                     })
                     .child(
@@ -363,8 +385,12 @@ impl LumiaApp {
                             .cursor_pointer()
                             .hover(|s| s.bg(gpui_kit::white().opacity(0.14)))
                             .tooltip(move |w, cx| {
-                                Tooltip::new(if wide { "Compact panel width" } else { "Expand panel width" })
-                                    .build(w, cx)
+                                Tooltip::new(if wide {
+                                    "Compact panel width"
+                                } else {
+                                    "Expand panel width"
+                                })
+                                .build(w, cx)
                             })
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 cx.stop_propagation();
@@ -379,117 +405,26 @@ impl LumiaApp {
                                 });
                             })
                             .child(
-                                Icon::new(if wide { IconName::Minimize } else { IconName::Maximize })
-                                    .size(px(13.0))
-                                    .text_color(rgb(palette.text)),
+                                Icon::new(if wide {
+                                    IconName::Minimize
+                                } else {
+                                    IconName::Maximize
+                                })
+                                .size(px(13.0))
+                                .text_color(rgb(palette.text)),
                             ),
                     )
-                    .child(Button::new("comfy-panel-close").ghost().icon(IconName::Close).on_click(
-                        move |_, _, cx| {
-                            let _ = h_close.update(cx, |this, cx| {
-                                this.comfy.panel_open = false;
-                                this.comfy.is_panning = false;
-                                cx.notify();
-                            });
-                        },
-                    )),
-            )
-            .into_any_element()
-    }
-
-    fn render_comfy_prompts_strip(
-        &self,
-        workflow: &ComfyWorkflow,
-        palette: Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let selected_id = self.comfy.selected_node_id;
-
-        div()
-            .flex_none()
-            .h(px(self.comfy.prompts_height))
-            .w_full()
-            .overflow_hidden()
-            .bg(gpui_kit::black().opacity(0.18))
-            .child(
-                div()
-                    .size_full()
-                    .overflow_y_scrollbar()
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .children(workflow.prompts.iter().enumerate().map(|(idx, entry)| {
-                let role_color = prompt_role_color(entry.role);
-                let is_selected = selected_id == Some(entry.node_id);
-                let node_id = entry.node_id;
-                let text_for_copy = entry.text.clone();
-                let preview = truncate_single_line(&entry.text, 110);
-                let dimmed = entry.mode != ComfyNodeMode::Active;
-
-                div()
-                    .id(("comfy-prompt-row", idx))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if is_selected {
-                        rgb(role_color)
-                    } else {
-                        rgb(0xffffff).opacity(0.08)
-                    })
-                    .bg(if is_selected {
-                        rgb(role_color).opacity(0.14)
-                    } else {
-                        rgb(0xffffff).opacity(0.03)
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(gpui_kit::white().opacity(0.08)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.comfy.focus_node(node_id);
-                            cx.notify();
-                        }),
-                    )
-                    .flex()
-                    .items_center()
-                    .gap_2()
                     .child(
-                        div()
-                            .flex_none()
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded_sm()
-                            .bg(rgb(role_color).opacity(if dimmed { 0.14 } else { 0.28 }))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(role_color))
-                            .child(entry.role.label()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_xs()
-                            .text_color(if dimmed {
-                                rgb(palette.muted_text)
-                            } else {
-                                rgb(palette.text)
-                            })
-                            .child(preview),
-                    )
-                    .child(self.render_comfy_copy_button(
-                        ("comfy-prompt-copy", idx),
-                        format!("prompt-{idx}"),
-                        "Copy",
-                        text_for_copy,
-                        palette,
-                    ))
-            })),
+                        Button::new("comfy-panel-close")
+                            .ghost()
+                            .icon(IconName::Close)
+                            .on_click(move |_, _, cx| {
+                                let _ = h_close.update(cx, |this, cx| {
+                                    this.comfy.close_panel();
+                                    cx.notify();
+                                });
+                            }),
+                    ),
             )
             .into_any_element()
     }

@@ -1,18 +1,15 @@
-use std::sync::Arc;
-use std::time::Duration;
-
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, rgb, AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement,
-    Point, Styled, Window,
+    div, px, rgb, AnyElement, Bounds, Context, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Point, Styled, Window,
 };
 use lumia_core::Annotation;
-use lumia_plugin_api::{CanvasOperation, CanvasOperationCommittedParams, EmptyResult};
+use lumia_plugin_api::CanvasOperation;
 
 use crate::app::LumiaApp;
 use crate::i18n::{tr, TextKey};
 use crate::palette::Palette;
-use crate::plugin_state::ActiveToolSettings;
+use crate::plugin_state::{ActiveToolSettings, PluginCommand};
 use crate::ui_state::AnnotationDrag;
 
 /// Minimum rectangle size in source pixels; smaller drags are treated as a
@@ -21,6 +18,7 @@ const MIN_RECTANGLE_SIZE: f32 = 4.0;
 
 /// The image's display rect and the pointer mapping from display-local to
 /// source-image coordinates, recomputed for each pointer event.
+#[derive(Debug, Clone, Copy)]
 struct AnnotationGeometry {
     left: f32,
     top: f32,
@@ -28,6 +26,73 @@ struct AnnotationGeometry {
     display_height: f32,
     source_width: f32,
     source_height: f32,
+}
+
+impl AnnotationGeometry {
+    fn contains(&self, pointer_x: f32, pointer_y: f32) -> bool {
+        pointer_x >= self.left
+            && pointer_x <= self.left + self.display_width
+            && pointer_y >= self.top
+            && pointer_y <= self.top + self.display_height
+    }
+
+    fn pointer_to_source(&self, pointer_x: f32, pointer_y: f32) -> (f32, f32) {
+        let local_x = pointer_x - self.left;
+        let local_y = pointer_y - self.top;
+        let x = (local_x / self.display_width * self.source_width).clamp(0.0, self.source_width);
+        let y = (local_y / self.display_height * self.source_height).clamp(0.0, self.source_height);
+        (x, y)
+    }
+}
+
+fn annotation_geometry_from_bounds(
+    image_bounds: Option<Bounds<Pixels>>,
+    fallback_display_size: Option<(f32, f32)>,
+    fallback_viewer_size: (f32, f32),
+    pan: (f32, f32),
+    source_dimensions: (u32, u32),
+) -> Option<AnnotationGeometry> {
+    let source_width = source_dimensions.0 as f32;
+    let source_height = source_dimensions.1 as f32;
+    if source_width <= 0.0 || source_height <= 0.0 {
+        return None;
+    }
+    if let Some(bounds) = image_bounds {
+        let display_width = f32::from(bounds.size.width);
+        let display_height = f32::from(bounds.size.height);
+        if display_width > 0.0 && display_height > 0.0 {
+            return Some(AnnotationGeometry {
+                left: f32::from(bounds.origin.x),
+                top: f32::from(bounds.origin.y),
+                display_width,
+                display_height,
+                source_width,
+                source_height,
+            });
+        }
+    }
+    let (display_width, display_height) = fallback_display_size?;
+    if display_width <= 0.0 || display_height <= 0.0 {
+        return None;
+    }
+    Some(AnnotationGeometry {
+        left: (fallback_viewer_size.0 - display_width) / 2.0 + pan.0,
+        top: (fallback_viewer_size.1 - display_height) / 2.0 + pan.1,
+        display_width,
+        display_height,
+        source_width,
+        source_height,
+    })
+}
+
+fn drag_source_rect(drag: AnnotationDrag, source_dimensions: (u32, u32)) -> (f32, f32, f32, f32) {
+    let max_w = source_dimensions.0 as f32;
+    let max_h = source_dimensions.1 as f32;
+    let x = drag.start_x.min(drag.current_x).clamp(0.0, max_w);
+    let y = drag.start_y.min(drag.current_y).clamp(0.0, max_h);
+    let right = drag.start_x.max(drag.current_x).clamp(0.0, max_w);
+    let bottom = drag.start_y.max(drag.current_y).clamp(0.0, max_h);
+    (x, y, (right - x).max(0.0), (bottom - y).max(0.0))
 }
 
 impl LumiaApp {
@@ -67,10 +132,10 @@ impl LumiaApp {
                         .border_color(rgb(palette.accent))
                 }))
                 .children(self.ui.annotation_drag.map(|drag| {
-                    let left = drag.start_x.min(drag.current_x);
-                    let top = drag.start_y.min(drag.current_y);
-                    let width = (drag.start_x - drag.current_x).abs();
-                    let height = (drag.start_y - drag.current_y).abs();
+                    let left = drag.start_x.min(drag.current_x) * scale;
+                    let top = drag.start_y.min(drag.current_y) * scale;
+                    let width = (drag.start_x - drag.current_x).abs() * scale;
+                    let height = (drag.start_y - drag.current_y).abs() * scale;
                     div()
                         .absolute()
                         .left(px(left))
@@ -184,28 +249,27 @@ impl LumiaApp {
     /// Returns false when the pointer misses the image so the caller can pan.
     pub(crate) fn handle_annotation_mouse_down(
         &mut self,
-        position: Point<gpui_kit::Pixels>,
+        position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self
+            .plugins
+            .active
+            .as_ref()
+            .is_none_or(|active| active.busy)
+        {
+            return false;
+        }
         let Some(geometry) = self.annotation_geometry(window) else {
             return false;
         };
         let pointer_x = f32::from(position.x);
         let pointer_y = f32::from(position.y);
-        if pointer_x < geometry.left
-            || pointer_x > geometry.left + geometry.display_width
-            || pointer_y < geometry.top
-            || pointer_y > geometry.top + geometry.display_height
-        {
+        if !geometry.contains(pointer_x, pointer_y) {
             return false;
         }
-        let local_x = pointer_x - geometry.left;
-        let local_y = pointer_y - geometry.top;
-        let x = (local_x / geometry.display_width * geometry.source_width)
-            .clamp(0.0, geometry.source_width);
-        let y = (local_y / geometry.display_height * geometry.source_height)
-            .clamp(0.0, geometry.source_height);
+        let (x, y) = geometry.pointer_to_source(pointer_x, pointer_y);
 
         match self.plugins.active_tool_settings() {
             Some(ActiveToolSettings::Text { .. }) => {
@@ -218,10 +282,10 @@ impl LumiaApp {
             }
             Some(ActiveToolSettings::Rectangle { .. }) => {
                 self.ui.annotation_drag = Some(AnnotationDrag {
-                    start_x: local_x,
-                    start_y: local_y,
-                    current_x: local_x,
-                    current_y: local_y,
+                    start_x: x,
+                    start_y: y,
+                    current_x: x,
+                    current_y: y,
                 });
                 cx.notify();
                 true
@@ -258,42 +322,26 @@ impl LumiaApp {
         }
     }
 
-    pub(crate) fn update_annotation_drag(
-        &mut self,
-        position: Point<gpui_kit::Pixels>,
-        window: &Window,
-    ) {
+    pub(crate) fn update_annotation_drag(&mut self, position: Point<Pixels>, window: &Window) {
         let Some(geometry) = self.annotation_geometry(window) else {
             return;
         };
+        let (x, y) = geometry.pointer_to_source(f32::from(position.x), f32::from(position.y));
         if let Some(drag) = self.ui.annotation_drag.as_mut() {
-            drag.current_x = f32::from(position.x) - geometry.left;
-            drag.current_y = f32::from(position.y) - geometry.top;
+            drag.current_x = x;
+            drag.current_y = y;
         }
     }
 
-    pub(crate) fn commit_annotation_rect(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(drag) = self.ui.annotation_drag else {
+    pub(crate) fn commit_annotation_rect(&mut self, _window: &Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.ui.annotation_drag.take() else {
             return;
         };
-        let Some(geometry) = self.annotation_geometry(window) else {
+        let Some(source_dimensions) = self.viewer.display_dimensions() else {
+            cx.notify();
             return;
         };
-        self.ui.annotation_drag = None;
-
-        let left = drag.start_x.min(drag.current_x);
-        let top = drag.start_y.min(drag.current_y);
-        let width = (drag.start_x - drag.current_x).abs();
-        let height = (drag.start_y - drag.current_y).abs();
-        let x = (left / geometry.display_width * geometry.source_width)
-            .clamp(0.0, geometry.source_width);
-        let y = (top / geometry.display_height * geometry.source_height)
-            .clamp(0.0, geometry.source_height);
-        let width = (width / geometry.display_width * geometry.source_width)
-            .clamp(0.0, geometry.source_width - x);
-        let height = (height / geometry.display_height * geometry.source_height)
-            .clamp(0.0, geometry.source_height - y);
-
+        let (x, y, width, height) = drag_source_rect(drag, source_dimensions);
         if width < MIN_RECTANGLE_SIZE || height < MIN_RECTANGLE_SIZE {
             cx.notify();
             return;
@@ -371,47 +419,33 @@ impl LumiaApp {
         let Some(active) = self.plugins.active.as_ref() else {
             return;
         };
-        let process = Arc::clone(&active.process);
-        let session_id = active.session_id.clone();
-        cx.background_executor()
-            .spawn(async move {
-                if let Ok(mut process) = process.lock() {
-                    let _ = process.request_with_timeout::<_, EmptyResult>(
-                        "canvas.operation_committed",
-                        CanvasOperationCommittedParams {
-                            session_id,
-                            operation,
-                        },
-                        Duration::from_secs(5),
-                    );
-                }
-            })
-            .detach();
+        let commands = active.commands.clone();
+        let command = PluginCommand::CanvasOperation {
+            session_id: active.session_id.clone(),
+            operation,
+        };
+        if let Err(async_channel::TrySendError::Full(command)) = commands.try_send(command) {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = commands.send(command).await;
+                })
+                .detach();
+        }
     }
 
     fn annotation_geometry(&self, window: &Window) -> Option<AnnotationGeometry> {
-        let (display_width, display_height) = self.scaled_image_size(window)?;
-        let (source_width, source_height) = self.viewer.display_dimensions()?;
-        let (viewer_width, viewer_height) = self.viewer_available_size(window);
-        Some(AnnotationGeometry {
-            left: (viewer_width - display_width) / 2.0 + self.viewer.viewport().pan_x,
-            top: (viewer_height - display_height) / 2.0 + self.viewer.viewport().pan_y,
-            display_width,
-            display_height,
-            source_width: source_width as f32,
-            source_height: source_height as f32,
-        })
+        let source_dimensions = self.viewer.display_dimensions()?;
+        let viewport = self.viewer.viewport();
+        annotation_geometry_from_bounds(
+            self.ui.viewer_image_bounds,
+            self.scaled_image_size(window),
+            self.viewer_available_size(window),
+            (viewport.pan_x, viewport.pan_y),
+            source_dimensions,
+        )
     }
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn image_coordinate_mapping_preserves_center() {
-        let source_width = 1000.0;
-        let display_width = 500.0;
-        let pointer = 250.0;
-        let mapped = pointer / display_width * source_width;
-        assert_eq!(mapped, 500.0);
-    }
-}
+#[path = "annotation_overlay_tests.rs"]
+mod tests;

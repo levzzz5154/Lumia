@@ -85,6 +85,7 @@ fn key(filter: ResampleFilter, target: (u32, u32), region: ImagePixelRect) -> Re
         height: target.1,
         region: Some(region),
         source_dimensions: Some(SOURCE),
+        rotation_quarter_turns: 0,
         pixels: None,
     }
 }
@@ -155,9 +156,11 @@ fn worst(a: &[u8], b: &[u8]) -> u8 {
     a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
 }
 
+type ResampleCase = ((u32, u32), (u32, u32, u32, u32));
+
 // Targets and regions cover enlarging and reducing, both pass orders (wide and
 // tall regions), offsets, and an axis left at its original length.
-const CASES: [((u32, u32), (u32, u32, u32, u32)); 5] = [
+const CASES: [ResampleCase; 5] = [
     ((244, 188), (30, 20, 160, 40)),
     ((244, 188), (100, 10, 30, 170)),
     ((23, 17), (2, 1, 20, 15)),
@@ -362,6 +365,7 @@ fn composite_slots_places_both_comparison_panes_into_one_texture() {
                 height: 16,
                 region: Some(region),
                 source_dimensions: Some((16, 16)),
+                rotation_quarter_turns: 0,
                 pixels: None,
             },
             source: ResampleSource::Bitmap(PreparedImage::from_decoded(img.clone()).render_image()),
@@ -388,4 +392,96 @@ fn composite_slots_places_both_comparison_panes_into_one_texture() {
     assert_eq!(at(20, 5), &[0, 0, 0, 0]);
     assert_eq!(at(30, 5), &right_color);
     assert_eq!(at(0, 0), &[0, 0, 0, 0]);
+}
+
+#[test]
+fn pre_reduce_steps_halves_until_final_scale_stays_within_four() {
+    assert!(pre_reduce_steps((400, 300), (100, 100)).is_empty());
+    assert_eq!(
+        pre_reduce_steps((8192, 8192), (100, 100)),
+        vec![
+            (4096, 4096),
+            (2048, 2048),
+            (1024, 1024),
+            (512, 512),
+            (256, 256)
+        ]
+    );
+    // Only the axis exceeding 4x is reduced.
+    assert_eq!(
+        pre_reduce_steps((1024, 64), (64, 64)),
+        vec![(512, 64), (256, 64)]
+    );
+}
+
+#[test]
+fn zero_dimension_and_out_of_bounds_regions_are_rejected() {
+    let Some(mut gpu) = headless() else { return };
+    let img = source(false);
+    let invalid_cases = [
+        ((0, 10), ImagePixelRect::new(0, 0, 1, 1)),
+        ((10, 0), ImagePixelRect::new(0, 0, 1, 1)),
+        ((10, 10), ImagePixelRect::new(5, 0, 6, 5)),
+        ((10, 10), ImagePixelRect::new(0, 8, 5, 4)),
+    ];
+    for (target, region) in invalid_cases {
+        let req = ResampleRequest {
+            key: key(ResampleFilter::MagicKernelSharp, target, region),
+            source: ResampleSource::Bitmap(PreparedImage::from_decoded(img.clone()).render_image()),
+        };
+        assert!(gpu.render(ResampleSlot::MainDisplay, req).is_err());
+    }
+}
+
+#[test]
+fn multi_stage_downscale_matches_cpu_and_preserves_solid_and_gradients() {
+    let Some(mut gpu) = headless() else { return };
+    let (sw, sh) = (512_u32, 512_u32);
+    let mut pixels = Vec::with_capacity((sw * sh * 4) as usize);
+    for y in 0..sh {
+        for x in 0..sw {
+            pixels.extend([(x / 2) as u8, (y / 2) as u8, 128, 255]);
+        }
+    }
+    let image = DecodedImage {
+        pixels_bgra8: pixels,
+        width: sw,
+        height: sh,
+    };
+    let (target, region) = ((32, 32), ImagePixelRect::new(0, 0, 32, 32));
+    for filter in [
+        ResampleFilter::Bilinear,
+        ResampleFilter::Lanczos,
+        ResampleFilter::MagicKernelSharp,
+    ] {
+        let mut req_key = key(filter, target, region);
+        req_key.source_dimensions = Some((sw, sh));
+        let gpu_out = on_gpu(&mut gpu, &image, req_key);
+        let cpu_out = lumia_core::resize_decoded_image(&image, filter, target.0, target.1).unwrap();
+        let diff = worst(&gpu_out, &cpu_out.pixels_bgra8);
+        assert!(diff <= 3, "{filter:?} 16x downscale differed by {diff}");
+    }
+}
+
+#[test]
+fn high_zoom_pixel_grid_stays_aligned_and_draws_on_transparent_pixels() {
+    let Some(mut gpu) = headless() else { return };
+    let mut img = DecodedImage {
+        pixels_bgra8: [20, 180, 220, 255].repeat(16),
+        width: 4,
+        height: 4,
+    };
+    img.pixels_bgra8[4..8].copy_from_slice(&[0, 0, 0, 0]);
+    let (target, region) = ((400, 400), ImagePixelRect::new(0, 0, 200, 100));
+    let mut req_key = pixel_key(target, region, true);
+    req_key.source_dimensions = Some((4, 4));
+    let out = on_gpu(&mut gpu, &img, req_key);
+    let px_at = |x: u32, y: u32| {
+        let i = ((y * region.width + x) * 4) as usize;
+        &out[i..i + 4]
+    };
+    assert_eq!(px_at(98, 50), &[20, 180, 220, 255]);
+    assert_ne!(px_at(99, 50), &[20, 180, 220, 255]);
+    assert_eq!(px_at(150, 50), &[0, 0, 0, 0]);
+    assert!(px_at(199, 50)[3] > 0, "grid line must render on alpha=0");
 }

@@ -95,12 +95,8 @@ impl LumiaApp {
         self.ui.show_settings_panel.then(|| {
             let language = self.settings.language;
             let viewport_size = window.viewport_size();
-            let panel_width = (f32::from(viewport_size.width) - 48.0)
-                .max(320.0)
-                .min(780.0);
-            let panel_height = (f32::from(viewport_size.height) - 48.0)
-                .max(360.0)
-                .min(520.0);
+            let panel_width = (f32::from(viewport_size.width) - 48.0).clamp(320.0, 780.0);
+            let panel_height = (f32::from(viewport_size.height) - 48.0).clamp(360.0, 520.0);
 
             let is_recording = self.ui.recording_shortcut.is_some();
 

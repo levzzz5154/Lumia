@@ -1,5 +1,8 @@
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::Context as _;
+use serde::{Deserialize, Serialize};
 
 mod association_formats;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -48,21 +51,6 @@ pub(crate) fn svg_thumbnail_handler_configured() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn register_svg_thumbnail_handler() -> anyhow::Result<()> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn unregister_svg_thumbnail_handler() -> anyhow::Result<()> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn svg_thumbnail_handler_configured() -> bool {
-    false
-}
-
 pub(crate) fn apply_native_dark_theme() {
     #[cfg(target_os = "macos")]
     macos::apply_native_dark_theme();
@@ -107,20 +95,74 @@ pub(crate) fn open_default_apps_settings() -> anyhow::Result<()> {
     platform::open_default_apps_settings()
 }
 
-/// Open `url` in the user's default system browser.
+/// Validate that `url` is a well-formed `http://` or `https://` URL with a host
+/// and no ASCII control characters before passing it to OS shell launchers.
+pub(super) fn validate_http_url(url: &str) -> anyhow::Result<&str> {
+    anyhow::ensure!(
+        !url.bytes().any(|byte| byte.is_ascii_control()),
+        "refusing to open URL containing control characters"
+    );
+    let rest = if url
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
+        &url[8..]
+    } else if url
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        &url[7..]
+    } else {
+        anyhow::bail!("refusing to open non-HTTP(S) URL: {url:?}");
+    };
+    anyhow::ensure!(
+        !rest.is_empty() && !rest.starts_with(['/', '\\']),
+        "refusing to open malformed HTTP(S) URL: {url:?}"
+    );
+    let parsed = url::Url::parse(url).with_context(|| format!("invalid HTTP(S) URL: {url:?}"))?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https") && parsed.has_host(),
+        "refusing to open invalid HTTP(S) URL: {url:?}"
+    );
+    Ok(url)
+}
+
+/// Open `url` in the user's default system browser. Only `http://` and
+/// `https://` URLs are accepted.
 pub(crate) fn open_url_in_browser(url: &str) -> anyhow::Result<()> {
+    validate_http_url(url)?;
     platform::open_url_in_browser(url)
+}
+
+/// Launch a cryptographically verified local installer file downloaded by the
+/// self-updater. Rejects relative paths, symlinks, directories, and missing files.
+pub(crate) fn launch_verified_installer(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path.is_absolute(),
+        "refusing to launch non-absolute installer path {}",
+        path.display()
+    );
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspect verified installer {}", path.display()))?;
+    anyhow::ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "refusing to launch non-regular installer path {}",
+        path.display()
+    );
+    platform::launch_verified_installer(path)
 }
 
 /// Reveal `path` in the system file manager, selecting the file when the
 /// platform supports it.
-pub(crate) fn open_file_location(path: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn open_file_location(path: &Path) -> anyhow::Result<()> {
     platform::open_file_location(path)
 }
 
 /// Move `path` to the operating system's trash / recycle bin so it can be
 /// recovered later, rather than deleting it permanently.
-pub(crate) fn delete_file_to_trash(path: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn delete_file_to_trash(path: &Path) -> anyhow::Result<()> {
     trash::delete(path)?;
     Ok(())
 }
@@ -128,4 +170,57 @@ pub(crate) fn delete_file_to_trash(path: &std::path::Path) -> anyhow::Result<()>
 #[cfg(target_os = "windows")]
 pub(crate) fn repair_legacy_file_associations() -> anyhow::Result<()> {
     platform::repair_legacy_associations(&std::env::current_exe()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_http_url_allows_only_http_and_https_urls() {
+        assert!(validate_http_url("https://github.com/iFence/lumia").is_ok());
+        assert!(validate_http_url("http://127.0.0.1:8080/test").is_ok());
+        assert!(validate_http_url(
+            "https://www.openstreetmap.org/?mlat=-33.8567844&mlon=151.2152967#map=16/-33.8567844/151.2152967"
+        )
+        .is_ok());
+
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            r"C:\Windows\System32\calc.exe",
+            r"\\attacker\share\payload.exe",
+            "javascript:alert(1)",
+            "ms-msdt:/id PCWDiagnostic",
+            "http:relative",
+            "https:///missing-host",
+            "--help",
+            " https://example.com",
+            "https://example.com/\nevil",
+            "https://example.com/\0evil",
+        ] {
+            assert!(
+                validate_http_url(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_verified_installer_rejects_relative_missing_and_directory_paths() {
+        assert!(launch_verified_installer(Path::new("relative-installer.exe")).is_err());
+
+        let temp = tempfile::TempDir::new().unwrap();
+        assert!(launch_verified_installer(temp.path()).is_err());
+        assert!(launch_verified_installer(&temp.path().join("missing.tar.gz")).is_err());
+
+        #[cfg(unix)]
+        {
+            let file = temp.path().join("real.tar.gz");
+            std::fs::write(&file, b"archive").unwrap();
+            let link = temp.path().join("link.tar.gz");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(launch_verified_installer(&link).is_err());
+        }
+    }
 }

@@ -29,6 +29,17 @@ impl LumiaApp {
         cx.notify();
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn set_load_community_index_on_startup(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.load_community_index_on_startup = enabled;
+        let _ = save_settings(&self.settings);
+        cx.notify();
+    }
+
     pub(crate) fn set_resample_filter(&mut self, filter: ResampleFilter, cx: &mut Context<Self>) {
         self.settings.resample_filter = filter;
         let _ = save_settings(&self.settings);
@@ -161,6 +172,7 @@ impl LumiaApp {
             return;
         };
         if event.keystroke.key == "escape" {
+            cx.stop_propagation();
             self.stop_recording_shortcut(cx);
             return;
         }
@@ -224,6 +236,8 @@ fn is_lumia_shortcut_action(action: &dyn Action) -> bool {
         || action.as_any().is::<OpenSettings>()
         || action.as_any().is::<About>()
         || action.as_any().is::<Quit>()
+        || action.as_any().is::<ToggleComfyWorkflow>()
+        || action.as_any().is::<ToggleComfyBBoxes>()
         || action.as_any().is::<CompareImages>()
         || action.as_any().is::<ToggleComparisonTarget>()
         || action.as_any().is::<CloseComparison>()
@@ -284,6 +298,8 @@ mod tests {
         let keymap = Keymap::new(vec![
             KeyBinding::new("cmd-v", Paste, Some("Input")),
             KeyBinding::new("cmd-o", OpenFile, Some("Lumia")),
+            KeyBinding::new("w", ToggleComfyWorkflow, Some("Lumia")),
+            KeyBinding::new("b", ToggleComfyBBoxes, Some("Lumia")),
         ]);
 
         let preserved = preserve_non_lumia_bindings(keymap.bindings());

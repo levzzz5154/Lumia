@@ -5,6 +5,7 @@ use std::sync::Arc;
 use lumia_core::ResampleFilter;
 
 pub(crate) const PARAMS_SIZE: u64 = 48;
+pub(crate) const MAX_SINGLE_PASS_DOWNSCALE: f64 = 4.0;
 
 pub(crate) fn kernel(filter: ResampleFilter) -> (u32, f64) {
     match filter {
@@ -13,6 +14,235 @@ pub(crate) fn kernel(filter: ResampleFilter) -> (u32, f64) {
         ResampleFilter::Lanczos => (2, 3.0),
         ResampleFilter::MagicKernelSharp => (3, 4.5),
     }
+}
+
+/// Iterative 2× downscale stages used before the final separable pass when
+/// either axis reduces by more than `MAX_SINGLE_PASS_DOWNSCALE`, keeping tap
+/// counts bounded even on extreme zoom-outs.
+pub(crate) fn pre_reduce_steps(source: (u32, u32), target: (u32, u32)) -> Vec<(u32, u32)> {
+    let mut steps = Vec::new();
+    let (mut cur_w, mut cur_h) = source;
+    if target.0 == 0 || target.1 == 0 {
+        return steps;
+    }
+    while f64::from(cur_w) / f64::from(target.0) > MAX_SINGLE_PASS_DOWNSCALE
+        || f64::from(cur_h) / f64::from(target.1) > MAX_SINGLE_PASS_DOWNSCALE
+    {
+        let next_w = if f64::from(cur_w) / f64::from(target.0) > MAX_SINGLE_PASS_DOWNSCALE {
+            (cur_w / 2).max(1)
+        } else {
+            cur_w
+        };
+        let next_h = if f64::from(cur_h) / f64::from(target.1) > MAX_SINGLE_PASS_DOWNSCALE {
+            (cur_h / 2).max(1)
+        } else {
+            cur_h
+        };
+        if (next_w, next_h) == (cur_w, cur_h) {
+            break;
+        }
+        steps.push((next_w, next_h));
+        cur_w = next_w;
+        cur_h = next_h;
+    }
+    steps
+}
+
+pub(crate) fn create_resample_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("lumia_resample_layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(PARAMS_SIZE),
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+pub(crate) fn create_resample_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_fullscreen"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(entry),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+pub(crate) fn create_texture_2d(
+    device: &wgpu::Device,
+    label: &str,
+    (width, height): (u32, u32),
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+pub(crate) fn write_source_texture(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    pixels: &[u8],
+    dimensions: (u32, u32),
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(dimensions.0 * 4),
+            rows_per_image: None,
+        },
+        wgpu::Extent3d {
+            width: dimensions.0,
+            height: dimensions.1,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_pass(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::RenderPipeline,
+    params: &wgpu::Buffer,
+    pass: Pass,
+    input: &wgpu::TextureView,
+    target: &wgpu::TextureView,
+    viewport: (u32, u32),
+) {
+    queue.write_buffer(params, 0, &pass.bytes());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("lumia_resample_bind_group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(input),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: params.as_entire_binding(),
+            },
+        ],
+    });
+    let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("lumia_resample_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: None,
+        ..Default::default()
+    });
+    render_pass.set_viewport(0.0, 0.0, viewport.0 as f32, viewport.1 as f32, 0.0, 1.0);
+    render_pass.set_scissor_rect(0, 0, viewport.0, viewport.1);
+    render_pass.set_pipeline(pipeline);
+    render_pass.set_bind_group(0, &bind_group, &[]);
+    render_pass.draw(0..3, 0..1);
+}
+
+pub(crate) fn ensure_pooled_texture<'a>(
+    device: &wgpu::Device,
+    cache: &'a mut Option<wgpu::Texture>,
+    label: &str,
+    (width, height): (u32, u32),
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+    max_dimension: u32,
+) -> &'a wgpu::Texture {
+    let reusable = cache.as_ref().is_some_and(|texture| {
+        let tw = texture.width();
+        let th = texture.height();
+        tw >= width
+            && th >= height
+            && tw <= width.saturating_mul(2).max(256)
+            && th <= height.saturating_mul(2).max(256)
+    });
+    if !reusable {
+        *cache = Some(device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: width.min(max_dimension),
+                height: height.min(max_dimension),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        }));
+    }
+    cache.as_ref().expect("pooled texture just allocated")
 }
 
 /// Source texels `[start, end)` that destination texels `[first, first + len)`
@@ -50,6 +280,20 @@ pub(crate) struct Pass {
 }
 
 impl Pass {
+    pub(crate) fn pre_reduce(source: (u32, u32), target: (u32, u32), premultiply: u32) -> Self {
+        Self {
+            source_len: source.0,
+            target_len: target.0,
+            target_offset: 0,
+            tap_origin: 0,
+            cross_offset: 0,
+            kernel: 0,
+            axis: 0,
+            premultiply,
+            grid: Some((source.1, target.1, 0)),
+        }
+    }
+
     pub(crate) fn bytes(&self) -> [u8; PARAMS_SIZE as usize] {
         let mut bytes = [0; PARAMS_SIZE as usize];
         let floats = [

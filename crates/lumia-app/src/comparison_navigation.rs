@@ -1,17 +1,32 @@
-//! Folder navigation for comparison mode.
+//! Folder navigation and hardened right-pane loading for comparison mode.
 //!
 //! The two panes hold images from independent folders, so each one walks its
 //! own sibling list. With no pane selected a step advances both; with one
 //! selected only that pane moves, matching how zoom, pan and rotation already
 //! narrow to the selection.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::{Context, Window};
-use lumia_core::FolderNavigation;
+use lumia_core::{DecodeCancellation, DecodePolicy, FolderNavigation, ImageLoadError};
+use lumia_plugin_api::PluginManifest;
+use lumia_plugin_host::{jpeg2000_manifest, jpeg_xl_manifest, photoshop_manifest};
 
 use crate::app::LumiaApp;
+use crate::display_resample::ResampleSlot;
+use crate::large_image::large_image_cache_dir;
 use crate::load_state::PreparedImage;
+use crate::professional_decode::is_professional_path;
+use crate::professional_preview::{decode_professional_preview, ProfessionalDecodeError};
+use crate::util::{format_load_error, is_svg_path};
+
+const COMPARISON_PREVIEW_EDGE: u32 = 2048;
+
+enum ComparisonDecodeOutcome {
+    Ready(PreparedImage),
+    Cancelled,
+    Failed(String),
+}
 
 impl LumiaApp {
     /// Step the comparison panes. Falls back to single-pane stepping outside
@@ -64,8 +79,6 @@ impl LumiaApp {
         let Some(path) = next else {
             return;
         };
-        // Stepping onto the file already shown is a no-op, which is what a
-        // single-image folder does on every step.
         if self
             .comparison
             .as_ref()
@@ -76,80 +89,166 @@ impl LumiaApp {
         self.load_comparison_image(path, cx);
     }
 
-    /// Decode `path` into the right pane and rescan its folder when the step
-    /// lands outside the list currently held.
-    pub(crate) fn load_comparison_image(
-        &mut self,
-        path: std::path::PathBuf,
-        cx: &mut Context<Self>,
-    ) {
+    fn comparison_professional_manifest(&self, path: &Path) -> Option<PluginManifest> {
+        let extension = path.extension()?.to_str()?;
+        if let Some(plugin) = self.plugins.registry.decoder_for_extension(extension) {
+            let mut manifest = plugin.manifest.clone();
+            manifest.entry = plugin.entry_path();
+            return Some(manifest);
+        }
+        if extension.eq_ignore_ascii_case("jxl") {
+            jpeg_xl_manifest().ok()
+        } else if ["jp2", "j2k", "j2c", "jpc"]
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+        {
+            jpeg2000_manifest().ok()
+        } else if extension.eq_ignore_ascii_case("psd") || extension.eq_ignore_ascii_case("psb") {
+            photoshop_manifest().ok()
+        } else {
+            None
+        }
+    }
+
+    /// Decode `path` into the right pane and rescan its folder concurrently
+    /// when the step lands outside the list currently held.
+    pub(crate) fn load_comparison_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let manifest = is_professional_path(&path)
+            .then(|| self.comparison_professional_manifest(&path))
+            .flatten();
         let Some(state) = self.comparison.as_mut() else {
             return;
         };
         let needs_scan = !state.navigation.contains(&path);
-        state.begin_load(path.clone());
+        let (generation, cancellation, retired_rotated) = state.begin_load(path.clone());
+        if let Some(retired) = retired_rotated {
+            cx.drop_image(retired.render_image(), None);
+        }
 
         let handle = self.self_handle.clone();
         cx.spawn(async move |_, cx| {
             let decode_path = path.clone();
-            let decode = cx
-                .background_executor()
-                .spawn(async move {
-                    crate::comparison_transform::load_decoded_image_for_comparison(&decode_path)
-                })
-                .await;
-            let scan = needs_scan.then(|| {
+            let decode_cancel = cancellation.clone();
+            let decode_task = cx.background_executor().spawn(async move {
+                decode_comparison_image(&decode_path, manifest, &decode_cancel)
+            });
+            let scan_task = needs_scan.then(|| {
                 let scan_path = path.clone();
                 cx.background_executor()
-                    .spawn(async move { FolderNavigation::scan(&scan_path) })
+                    .spawn(async move { FolderNavigation::scan(&scan_path).ok() })
             });
-            let catalog = match scan {
-                Some(task) => task.await.ok(),
-                None => None,
-            };
-            let size = {
+            let size_task = {
                 let size_path = path.clone();
                 cx.background_executor()
                     .spawn(async move { std::fs::metadata(&size_path).map(|meta| meta.len()).ok() })
-                    .await
             };
+            let scan_future = async {
+                match scan_task {
+                    Some(task) => task.await,
+                    None => None,
+                }
+            };
+            let (outcome, catalog, size) = futures::join!(decode_task, scan_future, size_task);
+
             let _ = handle.update(cx, |this, cx| {
                 let Some(state) = this.comparison.as_mut() else {
+                    if let ComparisonDecodeOutcome::Ready(img) = outcome {
+                        cx.drop_image(img.render_image(), None);
+                    }
                     return;
                 };
-                // A newer navigation already repointed the pane, so this
-                // decode is stale and must not overwrite the newer image.
-                if state.path != path {
+                // Reject stale completions by generation so stepping A -> B -> A
+                // never lets an older decode overwrite a newer one.
+                if state.generation != generation || cancellation.is_cancelled() {
+                    if let ComparisonDecodeOutcome::Ready(img) = outcome {
+                        cx.drop_image(img.render_image(), None);
+                    }
                     return;
                 }
+                state.cancellation = None;
                 if let Some(catalog) = catalog {
                     state.navigation = catalog;
                 }
                 state.file_size = size;
                 state.loading = false;
-                // Same reasoning as the left pane: the resample cache is only
-                // valid for the bitmap it was produced from.
-                state.right_resample.invalidate();
-                match decode {
-                    Ok(decoded) => {
+                state.right_resample.invalidate_and_drop(None, cx);
+                this.gpu_display.clear_slot(ResampleSlot::ComparisonRight);
+                this.gpu_display.clear_comparison_composite();
+
+                let mut async_rotation = None;
+                match outcome {
+                    ComparisonDecodeOutcome::Ready(prepared) => {
                         state.error = None;
-                        state.image = Some(PreparedImage::from_decoded(decoded));
-                        // A rotation requested while the decode was in flight
-                        // applies as soon as the image arrives.
-                        state.rebuild_rotated_image();
+                        state.replace_image_and_drop(prepared, None, cx);
+                        async_rotation = state.rebuild_rotated_image(None, cx);
                     }
-                    Err(error) => {
-                        state.error = Some(error.to_string());
-                        state.clear_image();
+                    ComparisonDecodeOutcome::Cancelled => return,
+                    ComparisonDecodeOutcome::Failed(message) => {
+                        state.error = Some(message);
+                        state.clear_image_and_drop(None, cx);
                     }
                 }
                 if state.take_pending_fit_reset() {
                     state.viewport.reset_fit();
                 }
+                if let Some((source, turns, rot_gen)) = async_rotation {
+                    this.spawn_comparison_right_rotation(source, turns, rot_gen, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+}
+
+fn decode_comparison_image(
+    path: &Path,
+    manifest: Option<PluginManifest>,
+    cancellation: &DecodeCancellation,
+) -> ComparisonDecodeOutcome {
+    if cancellation.is_cancelled() {
+        return ComparisonDecodeOutcome::Cancelled;
+    }
+    if is_svg_path(path) {
+        return ComparisonDecodeOutcome::Failed(
+            "SVG images are not supported in comparison view".to_string(),
+        );
+    }
+    if is_professional_path(path) {
+        let Some(manifest) = manifest else {
+            return ComparisonDecodeOutcome::Failed(
+                "Install the required preview plugin to compare this format".to_string(),
+            );
+        };
+        return match decode_professional_preview(path, &manifest, cancellation) {
+            Ok(preview) => ComparisonDecodeOutcome::Ready(preview.image),
+            Err(ProfessionalDecodeError::Cancelled) => ComparisonDecodeOutcome::Cancelled,
+            Err(error) => ComparisonDecodeOutcome::Failed(error.to_string()),
+        };
+    }
+
+    match lumia_core::load_decoded_image_from_path_with_policy(
+        path,
+        DecodePolicy::default(),
+        cancellation,
+    ) {
+        Ok(decoded) => ComparisonDecodeOutcome::Ready(PreparedImage::from_decoded(decoded)),
+        Err(ImageLoadError::Cancelled) => ComparisonDecodeOutcome::Cancelled,
+        Err(ImageLoadError::MemoryLimit { .. }) => {
+            let cache_dir = large_image_cache_dir();
+            match lumia_core::decode_large_image_preview(
+                path,
+                COMPARISON_PREVIEW_EDGE,
+                COMPARISON_PREVIEW_EDGE,
+                &cache_dir,
+                cancellation,
+            ) {
+                Ok(decoded) => ComparisonDecodeOutcome::Ready(PreparedImage::from_decoded(decoded)),
+                Err(_) if cancellation.is_cancelled() => ComparisonDecodeOutcome::Cancelled,
+                Err(error) => ComparisonDecodeOutcome::Failed(error.to_string()),
+            }
+        }
+        Err(error) => ComparisonDecodeOutcome::Failed(format_load_error(&error)),
     }
 }
 
@@ -159,7 +258,7 @@ mod tests {
     use crate::comparison::{next_pane_target, ComparisonState};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
+    fn temp_dir(tag: &str) -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -167,7 +266,7 @@ mod tests {
         std::env::temp_dir().join(format!("lumia-compare-nav-{tag}-{nonce}"))
     }
 
-    fn comparison(path: std::path::PathBuf, navigation: FolderNavigation) -> ComparisonState {
+    fn comparison(path: PathBuf, navigation: FolderNavigation) -> ComparisonState {
         let mut state = ComparisonState::new(path);
         state.navigation = navigation;
         state
@@ -177,18 +276,33 @@ mod tests {
     fn clicking_a_pane_chip_toggles_its_target() {
         assert_eq!(next_pane_target(None, true), Some(true));
         assert_eq!(next_pane_target(None, false), Some(false));
-        assert_eq!(
-            next_pane_target(Some(true), true),
-            None,
-            "clicking the targeted pane clears the target so both panes move together"
-        );
-        assert_eq!(
-            next_pane_target(Some(true), false),
-            Some(false),
-            "clicking the other pane moves the target across"
-        );
+        assert_eq!(next_pane_target(Some(true), true), None);
+        assert_eq!(next_pane_target(Some(true), false), Some(false));
         assert_eq!(next_pane_target(Some(false), false), None);
         assert_eq!(next_pane_target(Some(false), true), Some(true));
+    }
+
+    #[test]
+    fn begin_load_advances_generation_and_cancels_previous_decode() {
+        let mut state = ComparisonState::new(PathBuf::from("a.png"));
+        let (gen1, cancel1, _) = state.begin_load(PathBuf::from("a.png"));
+        assert!(!cancel1.is_cancelled());
+        let (gen2, cancel2, _) = state.begin_load(PathBuf::from("b.png"));
+        assert!(cancel1.is_cancelled());
+        assert!(!cancel2.is_cancelled());
+        assert_ne!(gen1, gen2);
+        state.cancel_in_flight();
+        assert!(cancel2.is_cancelled());
+    }
+
+    #[test]
+    fn svg_right_pane_returns_clear_error_without_raw_decode() {
+        let outcome = decode_comparison_image(
+            Path::new("diagram.svg"),
+            None,
+            &DecodeCancellation::default(),
+        );
+        assert!(matches!(outcome, ComparisonDecodeOutcome::Failed(_)));
     }
 
     #[test]
@@ -200,7 +314,6 @@ mod tests {
         }
         let navigation = FolderNavigation::scan(&dir.join("a.jpg")).unwrap();
         let state = comparison(dir.join("a.jpg"), navigation);
-        // The folder holds two images, so the right pane alone can advance.
         assert!(state.navigation.len() > 1);
         assert_eq!(
             state.navigation.step_path(&dir.join("a.jpg"), 1),

@@ -1,24 +1,23 @@
-use std::io::Write;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::WindowExt;
 use gpui_kit::{AppContext, Context, Focusable, ParentElement, Pixels, Point, Window};
-use http_client::{AsyncBody, HttpClient};
-use lumia_core::{
-    load_decoded_image_from_path, rotate_bgra8, rotate_decoded_image, supported_image_extensions,
-    FitMode,
-};
+use lumia_core::{rotate_bgra8, supported_image_extensions, FitMode};
 
 use crate::app::LumiaApp;
+use crate::comparison::ASYNC_ROTATE_PIXEL_THRESHOLD;
+use crate::display_resample::ResampleSlot;
 use crate::i18n::{tr, TextKey};
 use crate::load_state::PreparedImage;
 use crate::{
     CloseComparison, CompareImages, OpenFile, RotateClockwise, RotateCounterClockwise,
     ToggleComparisonTarget, ZoomFit, ZoomIn, ZoomOut,
 };
+
+#[path = "viewer_url_download.rs"]
+mod url_download;
 
 impl LumiaApp {
     pub(crate) fn compare_images(
@@ -53,18 +52,25 @@ impl LumiaApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_viewer_blocked() {
+            return;
+        }
         self.toggle_comparison_target(cx);
     }
 
     pub(crate) fn close_comparison_action(
         &mut self,
         _: &CloseComparison,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_comparison(cx);
+        if self.is_viewer_blocked() {
+            return;
+        }
+        self.close_comparison_with_window(Some(window), cx);
     }
 }
+
 impl LumiaApp {
     pub(crate) fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_viewer_blocked() {
@@ -142,7 +148,7 @@ impl LumiaApp {
                     let self_handle = self_handle.clone();
                     move |_, _window, cx| {
                         let url = url_input.read(cx).value().trim().to_string();
-                        if !url.starts_with("http://") && !url.starts_with("https://") {
+                        if url_download::validate_image_url(&url).is_err() {
                             let _ = self_handle.update(cx, |this, cx| {
                                 this.ui.error_message = Some(
                                     tr(this.settings.language, TextKey::OpenUrlInvalid).into(),
@@ -153,27 +159,32 @@ impl LumiaApp {
                         }
                         let handle = self_handle.clone();
                         let client = crate::bootstrap::http_client(cx);
-                        cx.spawn(async move |cx| match download_image(&client, &url).await {
-                            Ok(path) => {
-                                let _ = handle.update(cx, |this, cx| {
-                                    this.load_image(path, None, cx);
-                                    cx.notify();
-                                });
-                            }
-                            Err(error) => {
-                                let _ = handle.update(cx, |this, cx| {
-                                    this.ui.error_message = Some(
-                                        format!(
+                        cx.spawn(async move |cx| {
+                            let result = url_download::download_image(
+                                &client,
+                                cx.background_executor(),
+                                &url,
+                            )
+                            .await;
+                            match result {
+                                Ok(path) => {
+                                    let _ = handle.update(cx, |this, cx| {
+                                        this.load_image(path, None, cx);
+                                        cx.notify();
+                                    });
+                                }
+                                Err(error) => {
+                                    let _ = handle.update(cx, |this, cx| {
+                                        this.ui.error_message = Some(format!(
                                             "{}: {error:#}",
                                             tr(
                                                 this.settings.language,
                                                 TextKey::OpenUrlDownloadFailed
                                             )
-                                        )
-                                        .into(),
-                                    );
-                                    cx.notify();
-                                });
+                                        ));
+                                        cx.notify();
+                                    });
+                                }
                             }
                         })
                         .detach();
@@ -201,9 +212,6 @@ impl LumiaApp {
 
     pub(crate) fn zoom_in_view(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.ui.show_zoom_menu = false;
-        // Comparison mode drives two viewports at once, so it owns its own
-        // stepped zoom. `compare_zoom_step` performs the FitToWindow
-        // conversion that `prepare_manual_zoom` does for the single viewer.
         if self.comparison_active() {
             self.compare_zoom_in(window, cx);
             return;
@@ -228,10 +236,6 @@ impl LumiaApp {
 
     /// Scroll-wheel zoom anchored on the cursor position: the image point
     /// under the cursor stays fixed while the scale steps.
-    ///
-    /// The pre-zoom scale is derived from the displayed image frame's real
-    /// on-screen bounds (captured each paint), and the post-zoom pan is set
-    /// absolutely so anchoring never depends on recomputing layout analytically.
     pub(crate) fn scroll_zoom_at_cursor(
         &mut self,
         inward: bool,
@@ -242,8 +246,6 @@ impl LumiaApp {
         if self.is_viewer_blocked() {
             return;
         }
-        // Convert FitToWindow to an equivalent ActualSize zoom first so the
-        // step multiplies the scale that is actually on screen.
         self.prepare_manual_zoom(window);
         let image_bounds = self.ui.viewer_image_bounds;
         let surface_center = self.ui.viewer_surface_bounds.map(|bounds| bounds.center());
@@ -256,8 +258,6 @@ impl LumiaApp {
                 viewport.zoom_out();
             }
         }
-        // The renderer sizes the frame from this function's output, so gate on
-        // it being known rather than trusting a letterboxed fallback element.
         if image_bounds.is_some()
             && surface_center.is_some()
             && self.scaled_image_size(window).is_some()
@@ -272,12 +272,8 @@ impl LumiaApp {
                     let cursor_y = f32::from(cursor.y);
                     let anchor_x = (cursor_x - f32::from(image_bounds.origin.x)) / old_scale;
                     let anchor_y = (cursor_y - f32::from(image_bounds.origin.y)) / old_scale;
-                    // Frame origin that keeps the anchored point under the
-                    // cursor at the new scale.
                     let origin_x = cursor_x - anchor_x * new_scale;
                     let origin_y = cursor_y - anchor_y * new_scale;
-                    // The renderer places the frame at
-                    // center - dims*scale/2 + pan, so invert for the pan.
                     let pan_x =
                         origin_x - f32::from(center.x) + dimensions.0 as f32 * new_scale / 2.0;
                     let pan_y =
@@ -306,6 +302,10 @@ impl LumiaApp {
     }
 
     pub(crate) fn reset_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.comparison_active() {
+            self.compare_reset_fit(cx);
+            return;
+        }
         self.viewer.viewport_mut().reset_fit();
         self.ui.show_zoom_menu = false;
         self.refresh_large_image_tiles(window, cx);
@@ -316,11 +316,16 @@ impl LumiaApp {
         if self.is_viewer_blocked() || !self.viewer.has_document() {
             return;
         }
+        if self.comparison_active() {
+            self.compare_set_zoom(zoom, cx);
+            return;
+        }
         self.viewer.viewport_mut().set_zoom(zoom);
         self.ui.show_zoom_menu = false;
         self.refresh_large_image_tiles(window, cx);
         cx.notify();
     }
+
     pub(crate) fn toggle_fit_or_actual_size(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.is_viewer_blocked() || !self.viewer.has_document() {
             return;
@@ -350,6 +355,9 @@ impl LumiaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_viewer_blocked() {
+            return;
+        }
         if self.comparison_active() {
             self.compare_rotate(1, window, cx);
         } else {
@@ -363,6 +371,9 @@ impl LumiaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_viewer_blocked() {
+            return;
+        }
         if self.comparison_active() {
             self.compare_rotate(3, window, cx);
         } else {
@@ -384,7 +395,11 @@ impl LumiaApp {
         if let Some((width, height)) = previous_dimensions {
             self.annotations.rotate_by(quarter_turns, width, height);
         }
+        self.ui.pending_text_point = None;
+        self.ui.annotation_drag = None;
         self.ui.show_zoom_menu = false;
+        self.display_resample.invalidate_and_drop(Some(window), cx);
+        self.gpu_display.clear_slot(ResampleSlot::MainDisplay);
         self.rebuild_rotated_image(Some(window), cx);
         self.refresh_large_image_tiles(window, cx);
         cx.notify();
@@ -395,74 +410,68 @@ impl LumiaApp {
         current_window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let turns = self.viewer.rotation_quarter_turns();
+        self.ui.rotation_generation = self.ui.rotation_generation.wrapping_add(1);
+        let rotation_generation = self.ui.rotation_generation;
+        let turns = self.viewer.rotation_quarter_turns() % 4;
         self.loads.set_rotated_image(None, turns);
         if turns == 0 {
             self.release_retired_images(current_window, cx);
             return;
         }
 
-        let rotated = if let Some(image) = self.loads.current_image() {
-            let (width, height) = image.dimensions();
-            image
-                .pixels_bgra8()
-                .and_then(|pixels| rotate_bgra8(pixels, width, height, turns).ok())
-        } else if self.loads.is_decoding() {
-            // The progressive decoder will rebuild rotation when its preview
-            // or full-resolution frame arrives. Avoid a synchronous HEIC
-            // decode on the UI thread while that work is already in flight.
-            None
-        } else {
-            self.image_path()
-                .and_then(|path| load_decoded_image_from_path(path).ok())
-                .and_then(|image| rotate_decoded_image(&image, turns).ok())
+        let Some(image) = self.loads.current_image().cloned() else {
+            self.release_retired_images(current_window, cx);
+            return;
+        };
+        let (width, height) = image.dimensions();
+        if u64::from(width).saturating_mul(u64::from(height)) > ASYNC_ROTATE_PIXEL_THRESHOLD {
+            self.release_retired_images(current_window, cx);
+            let source_ref = image.render_image();
+            cx.spawn(async move |this, cx| {
+                let rotated = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let pixels = image.pixels_bgra8()?;
+                        rotate_bgra8(pixels, width, height, turns)
+                            .ok()
+                            .map(PreparedImage::from_decoded)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let same_source = this
+                        .loads
+                        .current_image()
+                        .is_some_and(|current| Arc::ptr_eq(&current.render_image(), &source_ref));
+                    if this.ui.rotation_generation != rotation_generation
+                        || this.viewer.rotation_quarter_turns() % 4 != turns
+                        || !same_source
+                    {
+                        if let Some(img) = rotated {
+                            cx.drop_image(img.render_image(), None);
+                        }
+                        return;
+                    }
+                    this.loads.set_rotated_image(rotated, turns);
+                    this.display_resample.invalidate_and_drop(None, cx);
+                    this.gpu_display.clear_slot(ResampleSlot::MainDisplay);
+                    if let Some(state) = this.comparison.as_mut() {
+                        state.left_resample.invalidate_and_drop(None, cx);
+                        this.gpu_display.clear_slot(ResampleSlot::ComparisonLeft);
+                        this.gpu_display.clear_comparison_composite();
+                    }
+                    this.release_retired_images(None, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
         }
-        .map(PreparedImage::from_decoded);
+
+        let rotated = image
+            .pixels_bgra8()
+            .and_then(|pixels| rotate_bgra8(pixels, width, height, turns).ok())
+            .map(PreparedImage::from_decoded);
         self.loads.set_rotated_image(rotated, turns);
         self.release_retired_images(current_window, cx);
-    }
-}
-
-async fn download_image(client: &Arc<dyn HttpClient>, url: &str) -> anyhow::Result<PathBuf> {
-    let response = client.get(url, AsyncBody::from(()), true).await?;
-    if !response.status().is_success() {
-        anyhow::bail!("http status {}", response.status());
-    }
-    let (_, mut body) = response.into_parts();
-    let mut bytes = Vec::new();
-    futures::io::AsyncReadExt::read_to_end(&mut body, &mut bytes).await?;
-
-    let extension = extension_for_bytes(&bytes)
-        .unwrap_or_else(|| extension_from_url(url).unwrap_or_else(|| "png".into()));
-    let mut temp = std::env::temp_dir();
-    temp.push(format!("lumia-url-{}.{}", std::process::id(), extension));
-    let mut file = std::fs::File::create(&temp)?;
-    file.write_all(&bytes)?;
-    Ok(temp)
-}
-
-fn extension_from_url(url: &str) -> Option<String> {
-    let path = url.split('?').next().unwrap_or(url);
-    let name = path.rsplit('/').next()?;
-    let extension = name.rsplit('.').next()?;
-    if extension.is_empty() || extension == name {
-        return None;
-    }
-    if lumia_core::is_supported_image_extension(extension) {
-        Some(extension.to_ascii_lowercase())
-    } else {
-        None
-    }
-}
-
-fn extension_for_bytes(bytes: &[u8]) -> Option<String> {
-    match bytes {
-        b if b.starts_with(b"\x89PNG") => Some("png".into()),
-        b if b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF => Some("jpg".into()),
-        b if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") => Some("gif".into()),
-        b if b.starts_with(b"RIFF") && b.len() >= 12 && &b[8..12] == b"WEBP" => Some("webp".into()),
-        b if b.starts_with(b"BM") => Some("bmp".into()),
-        b if b.starts_with(b"%PDF") => Some("pdf".into()),
-        _ => None,
     }
 }

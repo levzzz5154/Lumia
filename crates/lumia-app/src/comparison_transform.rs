@@ -1,14 +1,15 @@
 //! Zoom, pan, and rotation transforms for comparison mode, split from
 //! `comparison.rs`, which owns the state and pane rendering.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 
-use gpui_kit::{Context, Pixels, Point, Window};
-use lumia_core::{FitMode, ViewportState};
+use gpui_kit::{Bounds, Context, Pixels, Point, Window};
+use lumia_core::{rotate_bgra8, FitMode, ViewportState};
 
 use crate::app::LumiaApp;
-use crate::comparison::ComparisonState;
-use crate::display_resample::pane_fit_scale;
+use crate::comparison::{retire_comparison_state, ComparisonState};
+use crate::display_resample::{pane_fit_scale, ResampleSlot};
 use crate::load_state::PreparedImage;
 
 /// Convert FitToWindow into an equivalent ActualSize zoom so the following
@@ -26,6 +27,37 @@ fn usable_scale(scale: f32) -> bool {
     scale > 1e-6 && scale.is_finite()
 }
 
+fn effective_pane_scale(
+    viewport: &ViewportState,
+    dimensions: (u32, u32),
+    pane_bounds: Option<Bounds<Pixels>>,
+) -> Option<f32> {
+    match viewport.fit_mode {
+        FitMode::FitToWindow => pane_bounds.map(|bounds| pane_fit_scale(bounds.size, dimensions)),
+        _ => Some(viewport.zoom),
+    }
+}
+
+/// On-screen image frame origin and size derived directly from viewport state
+/// and pane bounds so rapid consecutive scroll events never read stale
+/// previous-frame `image_bounds`.
+fn pane_image_rect(
+    pane_bounds: Bounds<Pixels>,
+    viewport: &ViewportState,
+    dimensions: (u32, u32),
+    scale: f32,
+) -> (f32, f32, f32, f32) {
+    let width = dimensions.0 as f32 * scale;
+    let height = dimensions.1 as f32 * scale;
+    let origin_x = f32::from(pane_bounds.origin.x)
+        + (f32::from(pane_bounds.size.width) - width) * 0.5
+        + viewport.pan_x;
+    let origin_y = f32::from(pane_bounds.origin.y)
+        + (f32::from(pane_bounds.size.height) - height) * 0.5
+        + viewport.pan_y;
+    (origin_x, origin_y, width, height)
+}
+
 /// A cursor offset expressed as a fraction of `extent`, clamped to the frame
 /// so an anchor that falls outside it slides to the edge instead of flinging
 /// the pane off-screen.
@@ -39,11 +71,6 @@ fn relative_position(offset: f32, extent: f32) -> f32 {
 
 /// Pan that holds the image point at `fraction` of the frame steady on screen
 /// while the display scale moves from `old_scale` to `new_scale`.
-///
-/// For the pane under the cursor this is exactly "the point under the pointer
-/// stays under the pointer". The same fraction applied to a pane that is *not*
-/// hovered keeps its proportionally-equivalent point steady, which is what
-/// makes the two panes zoom as a pair.
 fn anchored_pan(
     pre: ViewportState,
     dimensions: (u32, u32),
@@ -61,6 +88,33 @@ fn anchored_pan(
     )
 }
 
+fn apply_anchored_scroll_zoom(
+    viewport: &mut ViewportState,
+    dimensions: Option<(u32, u32)>,
+    pane_bounds: Option<Bounds<Pixels>>,
+    inward: bool,
+    fraction: (f32, f32),
+) {
+    let pre = *viewport;
+    let fit_scale = pane_bounds
+        .zip(dimensions)
+        .map(|(bounds, dims)| pane_fit_scale(bounds.size, dims));
+    let old_scale = dimensions.and_then(|dims| effective_pane_scale(&pre, dims, pane_bounds));
+    prepare_for_step(viewport, fit_scale);
+    if inward {
+        viewport.zoom_in();
+    } else {
+        viewport.zoom_out();
+    }
+    let new_scale = viewport.zoom;
+    if let (Some(dims), Some(old_scale)) = (dimensions, old_scale) {
+        if usable_scale(old_scale) && usable_scale(new_scale) {
+            let (pan_x, pan_y) = anchored_pan(pre, dims, old_scale, new_scale, fraction);
+            viewport.set_pan(pan_x, pan_y);
+        }
+    }
+}
+
 impl LumiaApp {
     pub(crate) fn comparison_active(&self) -> bool {
         self.comparison.is_some()
@@ -69,13 +123,17 @@ impl LumiaApp {
     pub(crate) fn start_comparison(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.is_viewer_blocked()
             || self.image_path().is_none()
-            || path == self.image_path().unwrap()
+            || self.image_path() == Some(path.as_path())
         {
             return;
         }
-        self.comfy.resize_drag = None;
-        self.comfy.is_panning = false;
-        self.comfy.last_mouse_pos = None;
+        self.close_comparison(cx);
+        self.close_plugin_session(cx);
+        self.stop_slideshow(cx);
+        self.comfy.close_panel();
+        self.editing.show_menu = false;
+        self.ui.show_zoom_menu = false;
+        self.ui.context_menu_position = None;
         self.comparison = Some(ComparisonState::new(path.clone()));
         self.load_comparison_image(path, cx);
     }
@@ -92,7 +150,21 @@ impl LumiaApp {
     }
 
     pub(crate) fn close_comparison(&mut self, cx: &mut Context<Self>) {
-        self.comparison = None;
+        self.close_comparison_with_window(None, cx);
+    }
+
+    pub(crate) fn close_comparison_with_window(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.comparison.take() else {
+            return;
+        };
+        retire_comparison_state(state, window, cx);
+        self.gpu_display.clear_comparison_composite();
+        self.gpu_display.clear_slot(ResampleSlot::ComparisonLeft);
+        self.gpu_display.clear_slot(ResampleSlot::ComparisonRight);
         cx.notify();
     }
 
@@ -119,43 +191,21 @@ impl LumiaApp {
         let Some(state) = self.comparison.as_mut() else {
             return;
         };
+        let step_viewport = |viewport: &mut ViewportState, fit: Option<f32>| {
+            prepare_for_step(viewport, fit);
+            if inward {
+                viewport.zoom_in();
+            } else {
+                viewport.zoom_out();
+            }
+        };
         match individual {
             None => {
-                prepare_for_step(self.viewer.viewport_mut(), left_fit);
-                prepare_for_step(&mut state.viewport, right_fit);
+                step_viewport(self.viewer.viewport_mut(), left_fit);
+                step_viewport(&mut state.viewport, right_fit);
             }
-            Some(true) => prepare_for_step(&mut state.viewport, right_fit),
-            Some(false) => prepare_for_step(self.viewer.viewport_mut(), left_fit),
-        }
-        match individual {
-            None => {
-                let left = self.viewer.viewport_mut();
-                if inward {
-                    left.zoom_in();
-                } else {
-                    left.zoom_out();
-                }
-                if inward {
-                    state.viewport.zoom_in();
-                } else {
-                    state.viewport.zoom_out();
-                }
-            }
-            Some(true) => {
-                if inward {
-                    state.viewport.zoom_in();
-                } else {
-                    state.viewport.zoom_out();
-                }
-            }
-            Some(false) => {
-                let left = self.viewer.viewport_mut();
-                if inward {
-                    left.zoom_in();
-                } else {
-                    left.zoom_out();
-                }
-            }
+            Some(true) => step_viewport(&mut state.viewport, right_fit),
+            Some(false) => step_viewport(self.viewer.viewport_mut(), left_fit),
         }
         cx.notify();
     }
@@ -168,12 +218,42 @@ impl LumiaApp {
         self.compare_zoom_step(false, cx);
     }
 
+    /// Reset fit on every viewport comparison input targets.
+    pub(crate) fn compare_reset_fit(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.comparison.as_mut() else {
+            return;
+        };
+        match state.individual_target {
+            None => {
+                self.viewer.viewport_mut().reset_fit();
+                state.viewport.reset_fit();
+            }
+            Some(true) => state.viewport.reset_fit(),
+            Some(false) => self.viewer.viewport_mut().reset_fit(),
+        }
+        self.ui.show_zoom_menu = false;
+        cx.notify();
+    }
+
+    /// Apply an explicit zoom preset to every viewport comparison input targets.
+    pub(crate) fn compare_set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let Some(state) = self.comparison.as_mut() else {
+            return;
+        };
+        match state.individual_target {
+            None => {
+                self.viewer.viewport_mut().set_zoom(zoom);
+                state.viewport.set_zoom(zoom);
+            }
+            Some(true) => state.viewport.set_zoom(zoom),
+            Some(false) => self.viewer.viewport_mut().set_zoom(zoom),
+        }
+        self.ui.show_zoom_menu = false;
+        cx.notify();
+    }
+
     /// Toggle fit/actual-size on every viewport comparison input targets.
     pub(crate) fn compare_toggle_fit(&mut self, cx: &mut Context<Self>) {
-        let individual = match self.comparison.as_ref() {
-            Some(state) => state.individual_target,
-            None => return,
-        };
         fn toggle(viewport: &mut ViewportState) {
             if viewport.fit_mode == FitMode::FitToWindow {
                 viewport.reset_actual_size();
@@ -184,7 +264,7 @@ impl LumiaApp {
         let Some(state) = self.comparison.as_mut() else {
             return;
         };
-        match individual {
+        match state.individual_target {
             None => {
                 toggle(self.viewer.viewport_mut());
                 toggle(&mut state.viewport);
@@ -192,12 +272,14 @@ impl LumiaApp {
             Some(true) => toggle(&mut state.viewport),
             Some(false) => toggle(self.viewer.viewport_mut()),
         }
+        self.ui.show_zoom_menu = false;
         cx.notify();
     }
 
-    /// Scroll-wheel zoom anchored on the cursor. The hovered pane supplies
-    /// the anchor geometry; the resulting pan delta is applied to every
-    /// viewport affected by the zoom so paired images stay aligned.
+    /// Scroll-wheel zoom anchored on the cursor. The hovered pane supplies the
+    /// anchor fraction; each affected viewport independently computes its own
+    /// proportional pan from its own pre-zoom scale and dimensions so mismatched
+    /// resolutions stay anchored together.
     pub(crate) fn compare_scroll_zoom(
         &mut self,
         inward: bool,
@@ -206,172 +288,88 @@ impl LumiaApp {
         cx: &mut Context<Self>,
     ) {
         let left_dims = self.viewer.display_dimensions();
-        // The left pane renders from the main viewer's viewport; snapshot it
-        // before the match so the partner-pan delta uses the right baseline.
-        let main_viewport = *self.viewer.viewport();
-        let (
-            individual,
-            left_pane,
-            left_img,
-            left_pre,
-            right_pane,
-            right_img,
-            right_dims,
-            right_pre,
-        ) = match self.comparison.as_ref() {
-            Some(state) => (
-                state.individual_target,
-                state.left_pane_bounds,
-                state.left_image_bounds,
-                // Pre-zoom pan of the *left* pane, which renders from the main
-                // viewer's viewport. Using `state.viewport` here fed the right
-                // pane's own pan in as the baseline for the partner shift,
-                // desyncing the two panes on every wheel zoom.
-                main_viewport,
-                state.right_pane_bounds,
-                state.right_image_bounds,
-                state.display_image().map(PreparedImage::dimensions),
-                state.viewport,
-            ),
-            None => return,
-        };
+        let left_pre = *self.viewer.viewport();
+        let (individual, left_pane, right_pane, right_dims, right_pre) =
+            match self.comparison.as_ref() {
+                Some(state) => (
+                    state.individual_target,
+                    state.left_pane_bounds,
+                    state.right_pane_bounds,
+                    state.display_image().map(PreparedImage::dimensions),
+                    state.viewport,
+                ),
+                None => return,
+            };
         let hovered_left = left_pane.is_some_and(|bounds| bounds.contains(&cursor));
         let hovered_right = right_pane.is_some_and(|bounds| bounds.contains(&cursor));
 
-        let target_right = match individual {
-            Some(individual) => individual,
-            None if hovered_left || hovered_right => hovered_right,
-            // Cursor over the divider or outside the panes: plain zoom.
-            None => {
-                self.compare_zoom_step(inward, cx);
-                return;
-            }
-        };
-
-        let (image_bounds, dimensions) = if target_right {
-            (right_img, right_dims)
-        } else {
-            (left_img, left_dims)
-        };
-        let (Some(image_bounds), Some(dimensions)) = (image_bounds, dimensions) else {
+        if individual.is_none() && !hovered_left && !hovered_right {
             self.compare_zoom_step(inward, cx);
             return;
-        };
-        // The anchor is read from the pane the cursor is actually over, not
-        // from the pane being zoomed. When they are the same pane this is
-        // ordinary cursor-anchored zoom; when individual targeting sends the
-        // zoom to the opposite pane it anchors that pane at the
-        // proportionally-equivalent point of its own image. Feeding the
-        // absolute cursor coordinate into the target pane instead flung it
-        // far off-frame whenever the cursor sat outside the target.
-        let anchor_bounds = if hovered_right {
-            right_img
-        } else if hovered_left {
-            left_img
-        } else {
-            // Individual targeting with the cursor off both panes: nothing to
-            // read a relative position from, so zoom about the frame centre.
-            None
-        };
-        let fraction = anchor_bounds.map_or((0.5, 0.5), |bounds| {
-            (
-                relative_position(
-                    f32::from(cursor.x) - f32::from(bounds.origin.x),
-                    f32::from(bounds.size.width),
-                ),
-                relative_position(
-                    f32::from(cursor.y) - f32::from(bounds.origin.y),
-                    f32::from(bounds.size.height),
-                ),
-            )
-        });
+        }
 
-        let left_fit = left_pane
-            .zip(left_dims)
-            .map(|(bounds, dims)| pane_fit_scale(bounds.size, dims));
-        let right_fit = right_pane
-            .zip(right_dims)
-            .map(|(bounds, dims)| pane_fit_scale(bounds.size, dims));
-        {
-            let Some(state) = self.comparison.as_mut() else {
-                return;
+        let anchor_fraction =
+            |pane: Option<Bounds<Pixels>>, viewport: &ViewportState, dims: Option<(u32, u32)>| {
+                let (Some(bounds), Some(dims)) = (pane, dims) else {
+                    return (0.5, 0.5);
+                };
+                let Some(scale) = effective_pane_scale(viewport, dims, Some(bounds)) else {
+                    return (0.5, 0.5);
+                };
+                if !usable_scale(scale) {
+                    return (0.5, 0.5);
+                }
+                let (origin_x, origin_y, width, height) =
+                    pane_image_rect(bounds, viewport, dims, scale);
+                (
+                    relative_position(f32::from(cursor.x) - origin_x, width),
+                    relative_position(f32::from(cursor.y) - origin_y, height),
+                )
             };
-            match individual {
-                None => {
-                    prepare_for_step(self.viewer.viewport_mut(), left_fit);
-                    prepare_for_step(&mut state.viewport, right_fit);
-                }
-                Some(true) => prepare_for_step(&mut state.viewport, right_fit),
-                Some(false) => prepare_for_step(self.viewer.viewport_mut(), left_fit),
-            }
-            match individual {
-                None => {
-                    let left = self.viewer.viewport_mut();
-                    if inward {
-                        left.zoom_in();
-                    } else {
-                        left.zoom_out();
-                    }
-                    if inward {
-                        state.viewport.zoom_in();
-                    } else {
-                        state.viewport.zoom_out();
-                    }
-                }
-                Some(true) => {
-                    if inward {
-                        state.viewport.zoom_in();
-                    } else {
-                        state.viewport.zoom_out();
-                    }
-                }
-                Some(false) => {
-                    let left = self.viewer.viewport_mut();
-                    if inward {
-                        left.zoom_in();
-                    } else {
-                        left.zoom_out();
-                    }
-                }
-            }
-        }
-        // After prepare_for_step both viewports render at their zoom field.
-        let new_scale = if target_right {
-            self.comparison
-                .as_ref()
-                .map_or(right_pre.zoom, |state| state.viewport.zoom)
+        let fraction = if hovered_right {
+            anchor_fraction(right_pane, &right_pre, right_dims)
+        } else if hovered_left {
+            anchor_fraction(left_pane, &left_pre, left_dims)
         } else {
-            self.viewer.viewport().zoom
+            (0.5, 0.5)
         };
-
-        let old_scale = f32::from(image_bounds.size.width) / dimensions.0 as f32;
-        if !(usable_scale(old_scale) && usable_scale(new_scale)) {
-            cx.notify();
-            return;
-        }
-        let pre = if target_right { right_pre } else { left_pre };
-        let (pan_x, pan_y) = anchored_pan(pre, dimensions, old_scale, new_scale, fraction);
 
         let Some(state) = self.comparison.as_mut() else {
             return;
         };
         match individual {
             None => {
-                // Shift the partner viewport by the same delta so paired
-                // images keep their alignment.
-                let dx = pan_x - pre.pan_x;
-                let dy = pan_y - pre.pan_y;
-                if target_right {
-                    state.viewport.set_pan(pan_x, pan_y);
-                    self.viewer.viewport_mut().pan_by(dx, dy);
-                } else {
-                    self.viewer.viewport_mut().set_pan(pan_x, pan_y);
-                    state.viewport.pan_by(dx, dy);
-                }
+                apply_anchored_scroll_zoom(
+                    self.viewer.viewport_mut(),
+                    left_dims,
+                    left_pane,
+                    inward,
+                    fraction,
+                );
+                apply_anchored_scroll_zoom(
+                    &mut state.viewport,
+                    right_dims,
+                    right_pane,
+                    inward,
+                    fraction,
+                );
             }
-            Some(true) => state.viewport.set_pan(pan_x, pan_y),
-            Some(false) => self.viewer.viewport_mut().set_pan(pan_x, pan_y),
+            Some(true) => apply_anchored_scroll_zoom(
+                &mut state.viewport,
+                right_dims,
+                right_pane,
+                inward,
+                fraction,
+            ),
+            Some(false) => apply_anchored_scroll_zoom(
+                self.viewer.viewport_mut(),
+                left_dims,
+                left_pane,
+                inward,
+                fraction,
+            ),
         }
+        self.ui.show_zoom_menu = false;
         cx.notify();
     }
 
@@ -389,12 +387,8 @@ impl LumiaApp {
         }
     }
 
-    /// Rotate whichever panes comparison input currently targets.
-    ///
-    /// The left pane renders from the main viewer, so rotating it has to do
-    /// everything `rotate_display` does — including rebuilding the main
-    /// viewer's rotated bitmap. Without that rebuild `display_image()` finds
-    /// no rotated copy and the left pane falls back to "Loading image...".
+    /// Rotate whichever panes comparison input currently targets, invalidating
+    /// resample caches and offloading large pixel rotations off the UI thread.
     pub(crate) fn compare_rotate(
         &mut self,
         quarter_turns: u8,
@@ -417,12 +411,27 @@ impl LumiaApp {
             if let Some((width, height)) = previous_dimensions {
                 self.annotations.rotate_by(quarter_turns, width, height);
             }
+            self.ui.pending_text_point = None;
+            self.ui.annotation_drag = None;
+            self.display_resample.invalidate_and_drop(Some(window), cx);
+            self.gpu_display.clear_slot(ResampleSlot::MainDisplay);
+            self.gpu_display.clear_slot(ResampleSlot::ComparisonLeft);
         }
+        let mut async_right = None;
         if let Some(state) = self.comparison.as_mut() {
+            if affects_left {
+                state.left_resample.invalidate_and_drop(Some(window), cx);
+            }
             if affects_right {
                 state.rotation_quarter_turns = (state.rotation_quarter_turns + quarter_turns) % 4;
-                state.rebuild_rotated_image();
+                state.right_resample.invalidate_and_drop(Some(window), cx);
+                self.gpu_display.clear_slot(ResampleSlot::ComparisonRight);
+                async_right = state.rebuild_rotated_image(Some(window), cx);
             }
+        }
+        self.gpu_display.clear_comparison_composite();
+        if let Some((source, turns, generation)) = async_right {
+            self.spawn_comparison_right_rotation(source, turns, generation, cx);
         }
         if affects_left {
             self.rebuild_rotated_image(Some(window), cx);
@@ -431,12 +440,57 @@ impl LumiaApp {
         self.ui.show_zoom_menu = false;
         cx.notify();
     }
+
+    pub(crate) fn spawn_comparison_right_rotation(
+        &mut self,
+        source: PreparedImage,
+        turns: u8,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let source_ref = source.render_image();
+        let (width, height) = source.dimensions();
+        cx.spawn(async move |this, cx| {
+            let rotated = cx
+                .background_executor()
+                .spawn(async move {
+                    let pixels = source.pixels_bgra8()?;
+                    rotate_bgra8(pixels, width, height, turns)
+                        .ok()
+                        .map(PreparedImage::from_decoded)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(state) = this.comparison.as_mut() else {
+                    if let Some(img) = rotated {
+                        cx.drop_image(img.render_image(), None);
+                    }
+                    return;
+                };
+                let same_source = state
+                    .image
+                    .as_ref()
+                    .is_some_and(|img| Arc::ptr_eq(&img.render_image(), &source_ref));
+                if state.generation != generation
+                    || state.rotation_quarter_turns % 4 != turns
+                    || !same_source
+                {
+                    if let Some(img) = rotated {
+                        cx.drop_image(img.render_image(), None);
+                    }
+                    return;
+                }
+                state.right_resample.invalidate_and_drop(None, cx);
+                state.set_rotated_image_and_drop(rotated, None, cx);
+                this.gpu_display.clear_slot(ResampleSlot::ComparisonRight);
+                this.gpu_display.clear_comparison_composite();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
-/// Decode the right pane's image. Shared by the comparison entry point and by
-/// folder navigation, so both paths apply the same limits.
-pub(crate) fn load_decoded_image_for_comparison(
-    path: &Path,
-) -> Result<lumia_core::DecodedImage, lumia_core::ImageLoadError> {
-    lumia_core::load_decoded_image_from_path(path)
-}
+#[cfg(test)]
+#[path = "comparison_transform_tests.rs"]
+mod tests;

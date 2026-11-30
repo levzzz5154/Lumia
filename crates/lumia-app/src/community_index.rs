@@ -6,16 +6,38 @@
 //! is the single source of truth for discoverable third-party plugins. It is
 //! advisory only: it is never trusted for code execution. The authority is the
 //! Ed25519 signature on the `.lumiaplugin` package, which the existing install
-//! pipeline verifies via `inspect_official_package` before anything is staged.
+//! pipeline verifies via `inspect_official_package_and_manifest` before anything is staged.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{ensure, Context as _};
+use lumia_core::Language;
 use lumia_plugin_api::PluginPermission;
+use lumia_plugin_host::{current_target_arch, current_target_os};
 use semver::Version;
 
-use crate::plugin_package::{current_target_arch, current_target_os};
+use crate::community_text::{tr_community, CommunityTextKey};
+
+const COMMUNITY_INDEX_FILE: &str = "community-plugins.json";
 
 /// Highest `schema_version` this build understands. Unknown-larger schemas are
 /// rejected so a future incompatible index fails loudly instead of misparsing.
 const COMMUNITY_INDEX_SCHEMA_VERSION: u32 = 1;
+const TRUSTED_PLUGIN_HOSTS: [&str; 4] = [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "raw.githubusercontent.com",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommunityAction {
+    Incompatible,
+    Install,
+    Update,
+    Installed,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CommunityIndex {
@@ -143,13 +165,7 @@ pub(crate) fn matches_query(plugin: &CommunityPlugin, query: &str) -> bool {
         .chain(std::iter::once(plugin.name.clone()))
         .chain(std::iter::once(plugin.description.clone()))
         .chain(plugin.tags.clone())
-        .chain(
-            plugin
-                .author
-                .as_ref()
-                .map(|author| author.name.clone())
-                .into_iter(),
-        )
+        .chain(plugin.author.as_ref().map(|author| author.name.clone()))
         .collect();
     haystacks
         .iter()
@@ -172,6 +188,104 @@ pub(crate) fn is_compatible(version: &CommunityPluginVersion, current_lumia: &Ve
 
 fn parse_version(version: &CommunityPluginVersion) -> Version {
     Version::parse(&version.version).unwrap_or_else(|_| Version::new(0, 0, 0))
+}
+
+pub(crate) fn validate_community_artifact_url(url: &str) -> anyhow::Result<()> {
+    let parsed = url::Url::parse(url).context("invalid community plugin URL")?;
+    ensure!(
+        parsed.scheme() == "https",
+        "community plugin URL must use HTTPS"
+    );
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none() && parsed.port().is_none(),
+        "community plugin URL must not set credentials or custom port"
+    );
+    let host = parsed
+        .host_str()
+        .context("community plugin URL is missing a host")?;
+    ensure!(
+        TRUSTED_PLUGIN_HOSTS.contains(&host),
+        "untrusted community plugin host {host:?}"
+    );
+    Ok(())
+}
+
+pub(crate) fn is_newer_version(candidate: &str, installed: &str) -> bool {
+    match (Version::parse(candidate), Version::parse(installed)) {
+        (Ok(candidate), Ok(installed)) => candidate > installed,
+        _ => false,
+    }
+}
+
+pub(crate) fn community_action_for_plugin(
+    plugin: &CommunityPlugin,
+    installed_version: Option<&str>,
+    current_lumia: &Version,
+) -> CommunityAction {
+    let best = best_compatible_artifact_for_host(plugin, current_lumia);
+    match installed_version {
+        None if best.is_some() => CommunityAction::Install,
+        None => CommunityAction::Incompatible,
+        Some(installed)
+            if best.is_some_and(|(version, _)| is_newer_version(&version.version, installed)) =>
+        {
+            CommunityAction::Update
+        }
+        Some(_) => CommunityAction::Installed,
+    }
+}
+
+pub(crate) fn incompatible_plugin_message(language: Language, plugin: &CommunityPlugin) -> String {
+    if let Some((version, _)) = best_artifact_for_host(plugin) {
+        let prefix = tr_community(language, CommunityTextKey::CommunityRequiresLumia);
+        if version.minimum_lumia_version.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix} {}", version.minimum_lumia_version)
+        }
+    } else {
+        tr_community(language, CommunityTextKey::CommunityIncompatible).to_string()
+    }
+}
+
+pub(crate) fn plugin_downloads_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("lumia")
+        .join("plugin-downloads")
+}
+
+fn community_index_cache_path() -> Option<PathBuf> {
+    let dir = if cfg!(target_os = "linux") {
+        "lumia"
+    } else {
+        "Lumia"
+    };
+    dirs::data_dir().map(|data_dir| data_dir.join(dir).join(COMMUNITY_INDEX_FILE))
+}
+
+pub(crate) fn load_cached_index() -> Option<Arc<CommunityIndex>> {
+    let bytes = community_index_cache_path().and_then(|path| std::fs::read(path).ok())?;
+    parse_index(&bytes).ok().map(Arc::new)
+}
+
+pub(crate) fn save_cached_index(index: &CommunityIndex) {
+    let Some(path) = community_index_cache_path() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_string_pretty(index) else {
+        return;
+    };
+    let temporary = path.with_extension("json.tmp");
+    if std::fs::write(&temporary, json).is_ok() {
+        let _ = std::fs::rename(temporary, path);
+    }
 }
 
 #[cfg(test)]

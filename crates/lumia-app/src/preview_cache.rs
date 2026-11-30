@@ -3,14 +3,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui_kit::Context;
+use gpui_kit::{Context, Window};
 use lumia_core::{DecodeCancellation, ImageDocument, ImageFileMetadata, ImageMetadata};
 
 use crate::app::LumiaApp;
 use crate::large_image::{large_image_cache_dir, should_decode_large_image};
 use crate::load_state::PreparedImage;
 
-pub(crate) const PREVIEW_CACHE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const PREVIEW_CACHE_BYTES: usize = 96 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct CachedPreview {
@@ -91,11 +91,33 @@ impl PreviewCache {
         self.entries.contains_key(path)
     }
 
+    pub(crate) fn evict_path(&mut self, path: &Path) -> Option<PreparedImage> {
+        self.remove(path)
+    }
+
+    #[cfg(test)]
     pub(crate) fn insert(
         &mut self,
         path: PathBuf,
         entry: CachedPreview,
         pinned: Option<&Path>,
+    ) -> Vec<PreparedImage> {
+        let protected_arr: [&Path; 1];
+        let protected: &[&Path] = match pinned {
+            Some(pinned) => {
+                protected_arr = [pinned];
+                &protected_arr
+            }
+            None => &[],
+        };
+        self.insert_protecting(path, entry, protected)
+    }
+
+    pub(crate) fn insert_protecting(
+        &mut self,
+        path: PathBuf,
+        entry: CachedPreview,
+        protected: &[&Path],
     ) -> Vec<PreparedImage> {
         let mut released = self.remove(&path).into_iter().collect::<Vec<_>>();
         if entry.bytes > self.capacity {
@@ -106,7 +128,7 @@ impl PreviewCache {
         self.bytes += entry.bytes;
         self.lru.push_back(path.clone());
         self.entries.insert(path, entry);
-        released.extend(self.evict_to_budget(pinned));
+        released.extend(self.evict_to_budget(protected));
         released
     }
 
@@ -127,15 +149,25 @@ impl PreviewCache {
         Some(entry.image)
     }
 
-    fn evict_to_budget(&mut self, pinned: Option<&Path>) -> Vec<PreparedImage> {
+    fn evict_to_budget(&mut self, protected: &[&Path]) -> Vec<PreparedImage> {
         let mut released = Vec::new();
         while self.bytes > self.capacity {
-            let Some(candidate) = self
+            let candidate = self
                 .lru
                 .iter()
-                .find(|candidate| pinned.is_none_or(|pinned| candidate.as_path() != pinned))
+                .find(|candidate| !protected.contains(&candidate.as_path()))
                 .cloned()
-            else {
+                .or_else(|| {
+                    self.lru
+                        .iter()
+                        .find(|candidate| {
+                            protected
+                                .first()
+                                .is_none_or(|primary| candidate.as_path() != *primary)
+                        })
+                        .cloned()
+                });
+            let Some(candidate) = candidate else {
                 break;
             };
             if let Some(image) = self.remove(&candidate) {
@@ -216,12 +248,27 @@ impl LumiaApp {
     pub(crate) fn lookup_cached_preview(
         &mut self,
         path: &Path,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Option<CachedPreview> {
+        if !self.preview_cache.contains(path) {
+            return None;
+        }
         let file = file_metadata(path)?;
         let (entry, released) = self.preview_cache.lookup(path, &file);
-        self.release_cached_previews(released, cx);
+        self.release_cached_previews(released, window, cx);
         entry
+    }
+
+    pub(crate) fn evict_cached_preview(
+        &mut self,
+        path: &Path,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(image) = self.preview_cache.evict_path(path) {
+            self.release_cached_previews([image], window, cx);
+        }
     }
 
     pub(crate) fn store_cached_preview(
@@ -232,13 +279,27 @@ impl LumiaApp {
         file: ImageFileMetadata,
         cx: &mut Context<Self>,
     ) {
-        let pinned = self.image_path().map(Path::to_path_buf);
-        let released = self.preview_cache.insert(
+        let current = self.image_path().map(Path::to_path_buf);
+        let direction = if self.navigation_direction < 0 { -1 } else { 1 };
+        let forward = current
+            .as_deref()
+            .and_then(|current| self.navigation.step_path(current, direction))
+            .map(Path::to_path_buf);
+        let mut protected = Vec::with_capacity(2);
+        if let Some(current) = current.as_deref() {
+            protected.push(current);
+        }
+        if let Some(forward) = forward.as_deref() {
+            if !protected.contains(&forward) {
+                protected.push(forward);
+            }
+        }
+        let released = self.preview_cache.insert_protecting(
             path,
             CachedPreview::new(image, metadata, file),
-            pinned.as_deref(),
+            &protected,
         );
-        self.release_cached_previews(released, cx);
+        self.release_cached_previews(released, None, cx);
     }
 
     pub(crate) fn schedule_adjacent_preloads(&mut self, cx: &mut Context<Self>) {
@@ -248,9 +309,6 @@ impl LumiaApp {
         let Some(current) = self.image_path().map(Path::to_path_buf) else {
             return;
         };
-        if !self.preview_cache.contains(&current) {
-            return;
-        }
 
         let direction = if self.navigation_direction < 0 { -1 } else { 1 };
         let mut candidates = Vec::with_capacity(2);
@@ -323,10 +381,11 @@ impl LumiaApp {
     fn release_cached_previews(
         &mut self,
         images: impl IntoIterator<Item = PreparedImage>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         for image in images {
-            cx.drop_image(image.render_image(), None);
+            cx.drop_image(image.render_image(), window.as_deref_mut());
         }
     }
 }
@@ -346,95 +405,7 @@ fn is_jpeg_path(path: &Path) -> bool {
             extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg")
         })
 }
+
 #[cfg(test)]
-mod tests {
-    use std::time::{Duration, SystemTime};
-
-    use lumia_core::{
-        ColorDescription, DecodedImage, ImageMetadata, PixelFormat, TransferFunction,
-    };
-
-    use super::*;
-
-    fn prepared(width: u32, height: u32, value: u8) -> PreparedImage {
-        PreparedImage::from_decoded(DecodedImage {
-            pixels_bgra8: vec![value; width as usize * height as usize * 4],
-            width,
-            height,
-        })
-    }
-
-    fn metadata(width: u32, height: u32) -> ImageMetadata {
-        ImageMetadata {
-            width,
-            height,
-            color: ColorDescription {
-                pixel_format: PixelFormat::U8,
-                transfer: TransferFunction::Srgb,
-                has_alpha: false,
-            },
-            format_name: Some("jpeg".into()),
-            exif: Default::default(),
-        }
-    }
-
-    fn file(seconds: u64) -> ImageFileMetadata {
-        ImageFileMetadata {
-            size_bytes: seconds,
-            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)),
-        }
-    }
-
-    fn entry(value: u8, signature: u64) -> CachedPreview {
-        CachedPreview::new(prepared(1, 1, value), metadata(1, 1), file(signature))
-    }
-
-    #[test]
-    fn lru_never_exceeds_the_byte_budget() {
-        let mut cache = PreviewCache::new(8);
-        cache.insert(PathBuf::from("a.jpg"), entry(1, 1), None);
-        cache.insert(PathBuf::from("b.jpg"), entry(2, 2), None);
-        assert!(cache.lookup(Path::new("a.jpg"), &file(1)).0.is_some());
-
-        let released = cache.insert(PathBuf::from("c.jpg"), entry(3, 3), None);
-        assert_eq!(released.len(), 1);
-        assert!(cache.contains(Path::new("a.jpg")));
-        assert!(!cache.contains(Path::new("b.jpg")));
-        assert!(cache.contains(Path::new("c.jpg")));
-        assert_eq!(cache.bytes(), 8);
-    }
-
-    #[test]
-    fn oversized_and_stale_entries_are_released() {
-        let mut cache = PreviewCache::new(8);
-        let oversized = CachedPreview::new(prepared(2, 2, 1), metadata(2, 2), file(1));
-        assert_eq!(
-            cache
-                .insert(PathBuf::from("large.jpg"), oversized, None)
-                .len(),
-            1
-        );
-        assert_eq!(cache.bytes(), 0);
-
-        cache.insert(PathBuf::from("a.jpg"), entry(1, 1), None);
-        let (hit, released) = cache.lookup(Path::new("a.jpg"), &file(2));
-        assert!(hit.is_none());
-        assert_eq!(released.len(), 1);
-        assert_eq!(cache.bytes(), 0);
-    }
-
-    #[test]
-    fn preloads_are_sequential_and_restart_cancels_old_work() {
-        let mut state = PreviewPreloadState::default();
-        state.restart([PathBuf::from("next.jpg"), PathBuf::from("previous.jpg")]);
-        let old = state.next_job().unwrap();
-        assert!(state.next_job().is_none());
-
-        state.restart([PathBuf::from("new-next.jpg")]);
-        assert!(old.cancellation.is_cancelled());
-        assert!(!state.complete(old.generation));
-        let current = state.next_job().unwrap();
-        assert_eq!(current.path, PathBuf::from("new-next.jpg"));
-        assert!(state.complete(current.generation));
-    }
-}
+#[path = "preview_cache_tests.rs"]
+mod tests;
